@@ -1,0 +1,3 @@
+# Local-only notes and lists (for example a denylist used by scripts/check-private.sh)
+*.local
+*.local.md
