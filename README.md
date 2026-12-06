@@ -1,0 +1,235 @@
+# ai-autodeploy-loop
+
+[日本語](README.ja.md)
+
+An unattended loop that lets an AI coding agent pick a backlog item, implement it, verify it, merge it into
+`main`, and **deploy it to production without a human in between** — with the dangerous parts (pushing,
+deploying, deciding what may go out) kept on the host, outside the agent's reach.
+
+It is a small set of POSIX shell scripts and systemd units, extracted from a real single-host setup
+(a dev container and production on the same small VM) where the whole chain has completed cycles with no human action.
+
+---
+
+## Read this first: risks
+
+- **AI-written commits reach production without human review.** Every cycle that passes the checks is pushed
+  and deployed. The checks limit *which files* may change and run your tests; they do not judge whether the
+  change is good. Use this only for a project where a bad deploy is acceptable and quickly reversible.
+- **Inside the dev container, the agent can do anything its user can do.** Permission settings of the agent are
+  a convenience, not a boundary: the agent can edit files, run scripts, and **forge `.deploy/request` or
+  `.deploy/result-*`** directly, skipping the loop. Assume the container is hostile.
+- **The real defense is the host.** `host/bin/autodeploy.sh` decides, from a config file the agent cannot touch,
+  whether a SHA may go out: only allowlisted paths changed, no denylisted path changed, no new external URLs,
+  no secrets (gitleaks), and the SHA must be the head of the workspace branch. Your production build must run
+  your tests, so code that skipped the loop's verification still cannot be deployed with failing tests.
+- **Known gaps.** The URL check only sees literal `http://`/`https://` strings (not `wss://`, `//host`, or URLs
+  built at run time); it is a tripwire, and a strict CSP in DENY is the real control. gitleaks can be evaded on purpose
+  (for example with `gitleaks:allow`). A tiny race remains between checking `.deploy/` and writing the result
+  (the file name and content are fixed, so the damage is limited).
+  A forged request still goes through all host checks, but it skips the loop's verification (only the tests in
+  the production build remain). A forged result can make the loop continue. Watch both the loop's output and
+  the host's journal.
+
+### How to stop it
+
+- Loop (in the container): `Ctrl+C` in its terminal. It also stops by itself on any failure, `needs-human`, or `MAX_CYCLES`.
+- Host (stops all deploys for the project, including requests already written):
+  ```
+  systemctl --user disable --now autodeploy@myapp.path autodeploy@myapp.timer
+  ```
+
+### How to roll back
+
+- Right away: in the production clone, start the previous SHA's image (with `examples/docker/deploy.sh`,
+  images are tagged with the commit SHA):
+  ```
+  cd /srv/myapp && APP_TAG=<previous SHA> docker compose up -d --no-build
+  ```
+- For good: revert the commit in the workspace (`git revert`, inside the container), then let the loop deploy it,
+  or deploy it by hand with `~/bin/autodeploy.sh myapp --reviewed <SHA>` after reviewing the diff.
+- A failed deploy rolls itself back: the deploy command must exit non-zero only after restoring the previous version.
+
+---
+
+## What it does
+
+```
+ dev container (agent; no docker.sock, no git credentials)        host (systemd --user)
+ ------------------------------------------------------------      ---------------------------------------------
+ container/autoloop.sh
+   1. AUTOLOOP_CYCLE_CMD  (e.g. claude -p /autocycle)
+        implements one item on feat/, merges main (ff-only),
+        writes .deploy/cycle.json {"status":"ready","sha":...}
+   2. checks cycle.json, branch, clean tree, watched files
+   3. AUTOLOOP_VERIFY_CMD again (does not trust the agent)
+   4. writes .deploy/request  <SHA>  ------------------------->  autodeploy@myapp.path (or .timer, every 5 min)
+                                                                  ~/bin/autodeploy.sh myapp
+                                                                    reads ~/.config/autodeploy/myapp.conf
+                                                                    fetch file://workspace -> host-only bare repo
+                                                                    SHA == head of the workspace branch?
+                                                                    remote not ahead? free disk space?
+                                                                    changed paths within ALLOW, none in DENY?
+                                                                    no new external URLs? gitleaks clean?
+                                                                    push (from the bare repo)
+                                                                    cd PROD && DEPLOY_CMD <SHA>
+   5. waits for .deploy/result-<SHA>  <------------------------    writes .deploy/result-<SHA>
+      ok -> next cycle; anything else -> stop                         {"status":"ok|fail|needs-human", ...}
+```
+
+The only interface between the two sides is the `.deploy/` directory in the workspace.
+The cycle never writes `request` or `result-*`: it reports through `cycle.json`, and the loop writes the request
+only after its own verification passes.
+
+## Design (and why)
+
+- **The host never runs git inside the workspace.** The agent controls `.git/` there: `.git/hooks`,
+  `core.fsmonitor`, `core.sshCommand` and friends would run with the host's privileges (and your keys) the moment
+  you type `git status`. The host fetches the workspace branch into a **host-only bare repository** over
+  `file://` and pushes from there. The tests plant hooks and config in the workspace and check that none of them run.
+- **Changed paths are checked against an allowlist (ALLOW), not a denylist.** With a denylist, a new file
+  (a new CI workflow, a new compose override, a new script) goes through unnoticed. Everything outside ALLOW is
+  `needs-human`. The core of your defenses (for example the code that sets the Content-Security-Policy, and the
+  code that calls it) goes in **DENY**, so it needs a human even when it matches ALLOW. Every commit since the last
+  deploy is checked, not only the end result (everything in between is pushed, too); merge commits, symbolic links
+  and submodules always need a human, and a workspace whose `.git` uses alternates is refused.
+- **The allowlist lives only in the host's config file.** If it lived in the repository, the agent could widen
+  it in the same commit. The host reads the config only if it owns it and nobody else can write to it.
+- **The production build runs the tests.** A forged request skips the loop's verification; tests in the
+  `Dockerfile` (in their own stage, with `RUN --network=none`) close most of that gap. The `.dockerignore` is an
+  allowlist too (exclude everything, let back in what `COPY` needs), and a test checks that the two agree, so
+  `.env` files and keys never reach the build.
+- **The loop watches the agent's own permission files.** The agent can edit its settings, instructions, skills,
+  the verify script, and the loop itself. The loop hashes the watched files at start (always including its config
+  file and itself) and stops if anything changes, before writing a request.
+- **Unattended QA uses fixed commands only.** An agent composing shell on the spot (heredocs, curl loops,
+  ad-hoc browser scripts) either stops at a permission prompt or needs broad permissions. Pre-approve one fixed
+  script with validated arguments instead (`examples/qa/qa-screenshot.js`), and watch it.
+- **Small, boring parts.** POSIX `sh`, `git`, `jq`, `flock`, systemd user units. Results are written via a temp
+  file and `mv -T` after re-checking that `.deploy` was not swapped for a symlink; request files are read with a
+  timeout (FIFOs) and must be exactly 40 lowercase hex digits; each SHA is tried at most `MAX_ATTEMPTS` times.
+
+## Repository layout
+
+| Path | What |
+|---|---|
+| `host/bin/autodeploy.sh` | host side: checks, push, deploy, result. Install as `~/bin/autodeploy.sh` |
+| `host/systemd/autodeploy@.path` `.service` `.timer` | template units (instance name = project name). The timer is a safety net for requests the path unit missed |
+| `host/config/example.conf` | example of `~/.config/autodeploy/<name>.conf`, every setting commented |
+| `container/autoloop.sh` | the loop in the dev container |
+| `container/config.example` `verify.sh.example` | examples of `.autoloop/config` and `.autoloop/verify.sh` |
+| `examples/claude-code/autocycle.md` | a self-contained `/autocycle` skill for Claude Code |
+| `examples/qa/qa-screenshot.js` | a fixed screenshot command for unattended QA |
+| `examples/docker/` | `Dockerfile` with a test stage, allowlist `.dockerignore`, `test-dockerignore.sh`, `compose.yaml`, an example `deploy.sh` |
+| `tests/`, `scripts/test.sh` | tests with stubs (no docker, no network, no real agent) |
+| `docs/` | [installing on the host](docs/install-host.md), [the loop](docs/container.md), [adopting it in a project](docs/adopting.md) |
+
+## Requirements
+
+| Component | Version | Why / notes |
+|---|---|---|
+| Linux + systemd | systemd with user instances and `loginctl enable-linger` | template units (`autodeploy@.path/.service/.timer`) run as your user, also while logged out |
+| git (host) | **2.39 or newer** | the `file://` fetch from the agent's workspace is only trusted from this version on (nothing from the workspace's config may run) |
+| gitleaks | **v8.30.1** (pinned as `GITLEAKS_IMAGE`; the version these scripts were used with) | the host scans the history before every push; the container's verify script runs `gitleaks git` too |
+| Docker | Docker Engine with **BuildKit** (default since 23.0) and **Compose v2** (`docker compose`) | `RUN --network=none` in the Dockerfile needs BuildKit; the example deploy uses `docker compose`; gitleaks runs as `docker run` |
+| Podman (instead of Docker) | not tested | set `GITLEAKS_CMD` (a wrapper called as `GITLEAKS_CMD <bare repo> <SHA>`) and `PRUNE_CMD` (e.g. `podman image prune -f`), use `podman compose` in your deploy command, and check that your podman/buildah version honors `RUN --network=none` |
+| other host tools | `flock` (util-linux), `jq` is not needed on the host | |
+| dev container | the agent CLI, git, `jq`, gitleaks (same version), node 18+ for the QA example | the loop and its tests use `jq`; the tests ran with git 2.39.5 and node 22 |
+
+- The workspace is bind-mounted from the host with the same uid as the host user. **No docker socket and no git
+  credentials** inside the container.
+- The repository needs a deploy key with write access (one key per repository, on the host only).
+- Your project needs a verify script, a deploy command that follows the contract, and a production build that runs
+  the tests. See [docs/adopting.md](docs/adopting.md).
+
+## Install (summary)
+
+Full steps: [docs/install-host.md](docs/install-host.md). In short, as the host user (here `deploy`, project `myapp`):
+
+```
+N=myapp
+B=$HOME/.local/share/autodeploy/$N.git
+# 1. a deploy key for this repository only, and the host-only bare repository
+ssh-keygen -t ed25519 -N '' -C "autodeploy-$N" -f ~/.ssh/autodeploy_$N
+git init --bare "$B"
+git --git-dir="$B" remote add origin git@github.com:<owner>/<repo>.git
+git --git-dir="$B" config core.sshCommand "ssh -i $HOME/.ssh/autodeploy_$N -o IdentitiesOnly=yes"
+# 2. the script and units, from a reviewed checkout of this repository (never from the agent's workspace)
+install -m 755 host/bin/autodeploy.sh ~/bin/autodeploy.sh
+install -m 644 host/systemd/autodeploy@.* ~/.config/systemd/user/
+install -m 600 host/config/example.conf ~/.config/autodeploy/$N.conf   # then edit it
+# 3. try it, deploy once by hand, then enable
+~/bin/autodeploy.sh $N --dry-run
+~/bin/autodeploy.sh $N --reviewed <SHA>
+systemctl --user daemon-reload
+systemctl --user enable --now autodeploy@$N.path autodeploy@$N.timer
+```
+
+In the dev container: put `.autoloop/config` and `.autoloop/verify.sh` in the project, then run
+`MAX_CYCLES=1 container/autoloop.sh` inside tmux ([docs/container.md](docs/container.md)).
+
+## Settings
+
+Host: `~/.config/autodeploy/<name>.conf` (sourced as shell; see `host/config/example.conf`).
+
+| Name | Required | Meaning |
+|---|---|---|
+| `REPO` | yes | the agent's workspace. The path unit watches `~/<name>/.deploy/request` (override it otherwise) |
+| `PROD` | yes | the production clone; `DEPLOY_CMD` runs here |
+| `BARE` | yes | the host-only bare repository; pushes happen from here |
+| `ALLOW` | yes | paths that may change without review. `dir/` = everything below, no `/` = repository root only, with `/` = whole path |
+| `GITLEAKS_IMAGE` | yes | pinned gitleaks image |
+| `MIN_FREE_KB` | yes | minimum free disk space before building (else `needs-human`) |
+| `DENY` | | paths that always need a human, even inside ALLOW. A pattern without `/` matches that name at any depth |
+| `URL_CHECK_PATHS` | | git pathspecs where a new external URL means `needs-human` (empty = no check) |
+| `DEPLOY_CMD` | | default `deploy/deploy.sh`; run in `PROD` as `DEPLOY_CMD <SHA>` (split on spaces; see below) |
+| `BRANCH` / `REMOTE` | | default `main` / `origin` |
+| `DISK_PATH` | | where to measure free space (default `/`) |
+| `MAX_ATTEMPTS` | | tries per SHA (default 2) |
+| `MIN_INTERVAL` | | minimum seconds between deploy attempts (default 60; a request that comes too early waits for the timer) |
+| `STATE_DIR` | | lock and temp files (default `~/.local/state/autodeploy/<name>`; same file system as `REPO`) |
+| `PRUNE_CMD` | | cleanup after success (default `docker builder prune -f --filter until=72h`, host-wide) |
+| `GITLEAKS_CMD` | | replaces the gitleaks `docker run` (tests) |
+
+`DEPLOY_CMD`, `PRUNE_CMD` and `GITLEAKS_CMD` are run **unquoted** (`exec $DEPLOY_CMD "$SHA"`), so a command with fixed
+arguments works. The value is only split on spaces: shell syntax (`;` `|` `&&` `>` `$(...)`, backticks, quotes)
+is **not** interpreted and becomes literal arguments, and arguments cannot contain spaces. Put anything more complex
+in a script and point the setting at it. This is acceptable only because the config file lives on the host and only
+you can write it; never derive these values from the workspace.
+
+Loop: `.autoloop/config` in the repository (or `AUTOLOOP_CONFIG`; see `container/config.example`).
+
+| Name | Required | Meaning |
+|---|---|---|
+| `AUTOLOOP_CYCLE_CMD` | yes | one cycle, run with `</dev/null`; must end by writing `.deploy/cycle.json` |
+| `AUTOLOOP_VERIFY_CMD` | yes | verification, run with `</dev/null` at start and after every cycle |
+| `AUTOLOOP_GUARD_FILES` | | repository paths to watch (default: Claude Code settings and instruction files, `.autoloop`) |
+| `AUTOLOOP_GUARD_HOME_FILES` | | paths under `$HOME` to watch (default: `~/.claude` settings, agents, skills, commands, plugins) |
+| `AUTOLOOP_GUARD_CLAUDE_JSON` | | also compare permission keys of `~/.claude.json` (default `yes`) |
+| `AUTOLOOP_NAME` / `AUTOLOOP_BRANCH` | | name used in messages / branch (default `main`) |
+| `MAX_CYCLES` `RESULT_TIMEOUT` `POLL` | | environment variables (or `AUTOLOOP_*` in the config): 5 cycles, 1200 s, 10 s |
+
+The config file and `autoloop.sh` itself are always watched, whatever the lists say.
+
+## Caveats
+
+- **The first deploy after changing the deploy script runs the old one.** `autodeploy.sh` runs the deploy script
+  of the commit currently in production; that script merges the new commit and so replaces itself. A change to the
+  deploy script takes effect from the following deploy. (This is also why the example runs everything inside `main()`.)
+- **Use `journalctl --user-unit`.** On some distributions (for example Oracle Linux), `journalctl --user -u autodeploy@myapp`
+  shows nothing. `journalctl --user-unit 'autodeploy@myapp'` works.
+- `fail` and `needs-human` mark a SHA as handled; it is not retried automatically. Fix the cause, then deploy it
+  with `--reviewed`, or let the next cycle produce a new SHA.
+- On a single small host, do not run several loops at once: builds share the CPU, memory and docker's disk.
+
+## Development
+
+```
+make test     # or ./scripts/test.sh
+make lint     # shellcheck on every *.sh (CI runs both on every push and pull request)
+```
+
+## License
+
+MIT. See [LICENSE](LICENSE). Security reports: [SECURITY.md](SECURITY.md).
+Repository: <https://github.com/mmottyy/ai-autodeploy-loop>

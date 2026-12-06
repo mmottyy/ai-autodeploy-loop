@@ -1,0 +1,225 @@
+# ai-autodeploy-loop
+
+[English](README.md)
+
+AI のコーディングエージェントが、バックログから1項目を選んで実装・検証し、`main` に取り込み、
+**人を挟まずに本番へデプロイする**ための無人のループ。push・デプロイ・「何を出してよいか」の判断といった危険な部分は、
+エージェントの手の届かないホスト側に置く。
+
+POSIX シェルのスクリプトと systemd のユニットだけでできている。開発コンテナと本番が同じ小さな VM に同居する実際の環境から切り出したもので、
+その環境では、一連の流れが人の操作なしで最後まで通っている。
+
+---
+
+## 最初に読むこと: 危険性
+
+- **AI が書いたコミットが、人のレビューなしで本番に出る。** 検査を通ったサイクルは、すべて push されデプロイされる。
+  検査が制限するのは「どのファイルを変えてよいか」と、テストが通ることだけ。変更の良し悪しは判断しない。
+  デプロイの失敗が許され、すぐに戻せるプロジェクトだけで使うこと。
+- **開発コンテナの中では、エージェントは何でもできる。** エージェントの権限設定は便利のためのもので、境界ではない。
+  エージェントはファイルを書き換え、スクリプトを実行し、ループを通さずに **`.deploy/request` や `.deploy/result-*` を偽造**することもできる。
+  コンテナは敵対的だと考える。
+- **守りの本体はホストにある。** `host/bin/autodeploy.sh` が、エージェントの触れない設定ファイルに基づいて、その SHA を出してよいかを決める。
+  条件は、変更が許可リストの中だけであること、除外リストに当たらないこと、外部 URL が増えていないこと、秘密情報がないこと（gitleaks）、
+  SHA が作業フォルダのブランチの先頭であること。さらに本番のビルドでテストを実行させる。
+  そうすれば、ループの検証を飛ばしたコードでも、テストが落ちたままではデプロイされない。
+- **分かっている穴。** URL の検査は、そのまま書かれた `http://`・`https://` の文字列しか見ない（`wss://`・`//host`・実行時に組み立てた URL は見ない）。
+  これは見張りで、本当の歯止めは DENY に入れた厳しい CSP。gitleaks は、意図して避ければ（たとえば `gitleaks:allow`）すり抜けられる。
+  `.deploy/` を確かめてから結果を書くまでの、ごく短い競合も残る（ファイル名と中身は固定なので、影響は小さい）。
+  偽造された request でもホストの検査はすべて通る必要があるが、ループの検証は飛ばされる（残るのは本番ビルドのテストだけ）。
+  偽造された result で、ループを先に進めることもできる。ループの出力とホストのジャーナルの両方を見ること。
+
+### 止め方
+
+- ループ（コンテナ内）: そのターミナルで `Ctrl+C`。失敗・`needs-human`・`MAX_CYCLES` でも自分で止まる。
+- ホスト（そのプロジェクトのデプロイをすべて止める。書かれた request も処理しない）:
+  ```
+  systemctl --user disable --now autodeploy@myapp.path autodeploy@myapp.timer
+  ```
+
+### 戻し方
+
+- すぐに戻す: 本番用クローンで、前の SHA のイメージを起動する（`examples/docker/deploy.sh` は、イメージにコミットの SHA のタグを付ける）。
+  ```
+  cd /srv/myapp && APP_TAG=<前の SHA> docker compose up -d --no-build
+  ```
+- きちんと戻す: 作業フォルダ（コンテナの中）でそのコミットを `git revert` し、ループにデプロイさせる。
+  または差分をレビューしてから、`~/bin/autodeploy.sh myapp --reviewed <SHA>` で手でデプロイする。
+- デプロイの失敗は自動で戻る。デプロイコマンドは、前の版に戻してから0以外で終わる決まりになっている。
+
+---
+
+## 何をするものか
+
+```
+ 開発コンテナ(エージェント。docker.sock も git の認証情報もない)    ホスト(systemd --user)
+ ------------------------------------------------------------      ---------------------------------------------
+ container/autoloop.sh
+   1. AUTOLOOP_CYCLE_CMD(例: claude -p /autocycle)
+        feat/ で1項目を実装し、main に ff マージして
+        .deploy/cycle.json {"status":"ready","sha":...} を書く
+   2. cycle.json・ブランチ・未コミットの変更・見張るファイルを確かめる
+   3. AUTOLOOP_VERIFY_CMD をもう一度実行する(エージェントの申告を信じない)
+   4. .deploy/request に <SHA> を書く  ------------------------->  autodeploy@myapp.path(または5分ごとの .timer)
+                                                                  ~/bin/autodeploy.sh myapp
+                                                                    ~/.config/autodeploy/myapp.conf を読む
+                                                                    作業フォルダを file:// でホスト専用の bare に fetch
+                                                                    SHA が作業フォルダのブランチの先頭か
+                                                                    リモートに先を越されていないか、空き容量は足りるか
+                                                                    変更が ALLOW の中だけで、DENY に当たらないか
+                                                                    外部 URL が増えていないか、gitleaks で検出がないか
+                                                                    push(bare から)
+                                                                    cd PROD && DEPLOY_CMD <SHA>
+   5. .deploy/result-<SHA> を待つ  <------------------------------  .deploy/result-<SHA> を書く
+      ok なら次のサイクル。ほかは止まる                                {"status":"ok|fail|needs-human", ...}
+```
+
+コンテナとホストのやりとりは、作業フォルダの `.deploy/` だけ。
+サイクル（エージェント）は `request` も `result-*` も書かない。結果は `cycle.json` で報告し、
+request はループが自分で検証を通してから書く。
+
+## 設計の要点（となぜそうするか）
+
+- **ホストは、作業フォルダで git を実行しない。** そこの `.git/` はエージェントが書き換えられる。
+  `.git/hooks` や `core.fsmonitor`・`core.sshCommand` などに仕込まれたコマンドが、`git status` を打った瞬間に、
+  ホストの権限（とあなたの鍵）で動いてしまう。ホストは、作業フォルダのブランチを `file://` で**ホスト専用の bare リポジトリ**に fetch し、
+  そこから push する。テストは、作業フォルダに hooks や設定を仕込み、どれも動かないことを確かめている。
+- **変更されたパスは、除外リストではなく許可リスト（ALLOW）で判定する。** 除外リストだと、新しいファイル
+  （新しい CI のワークフロー、新しい compose の上書き、新しいスクリプト）が素通りする。ALLOW の外はすべて `needs-human`。
+  守りの要（たとえば Content-Security-Policy を設定するコードと、それを呼び出すコード）は **DENY** に入れ、ALLOW に当たっても人のレビューを必須にする。
+  判定するのは最終結果だけでなく、前回デプロイからの**コミットごとの**変更（途中のコミットも push されるため）。
+  マージコミット・シンボリックリンク・サブモジュールは必ず人が見る。`.git` が alternates を使う作業フォルダは断る。
+- **許可リストは、ホストの設定ファイルにだけ置く。** リポジトリにあると、エージェントが同じコミットで広げられる。
+  ホストは、自分が持ち主で、ほかの人が書けない設定ファイルしか読まない。
+- **本番のビルドでテストを実行する。** 偽造された request は、ループの検証を飛ばす。`Dockerfile` の中でテストを
+  （別の段階で、`RUN --network=none` で）実行すれば、その穴のほとんどがふさがる。`.dockerignore` も許可方式
+  （いったん全部除外し、`COPY` に要るものだけ戻す）にし、両者が合っているかをテストで確かめる。`.env` や鍵がビルドに送られない。
+- **ループは、エージェント自身の権限ファイルを見張る。** エージェントは、自分の設定・指示・スキル・検証スクリプト・ループ自体を書き換えられる。
+  ループは起動時に、見張るファイル（設定ファイル自身とループ自身は必ず含む）のハッシュを取り、変わったら request を書く前に止まる。
+- **無人の QA では、決まったコマンドだけを使う。** その場でシェルを組ませる（ヒアドキュメント、curl での待ち、即席のブラウザのスクリプト）と、
+  許可の確認で止まるか、広い許可が要る。引数を検査する決まったスクリプトを1つだけ許可し（`examples/qa/qa-screenshot.js`）、それを見張る。
+- **小さく、地味な部品で作る。** POSIX `sh`・`git`・`jq`・`flock`・systemd のユーザーユニット。
+  結果は一時ファイルに書き、`.deploy` がシンボリックリンクに差し替えられていないかを確かめ直してから `mv -T` で置く。
+  request はタイムアウト付きで読み（FIFO 対策）、小文字の16進数40桁だけを受け付ける。同じ SHA は `MAX_ATTEMPTS` 回までしか試さない。
+
+## 構成
+
+| パス | 中身 |
+|---|---|
+| `host/bin/autodeploy.sh` | ホスト側の本体（検査・push・デプロイ・結果）。`~/bin/autodeploy.sh` に置く |
+| `host/systemd/autodeploy@.path` `.service` `.timer` | テンプレートのユニット（インスタンス名がプロジェクト名）。timer は、path が拾い損ねたときの見直し |
+| `host/config/example.conf` | `~/.config/autodeploy/<名前>.conf` の例。全項目に説明付き |
+| `container/autoloop.sh` | 開発コンテナのループ |
+| `container/config.example` `verify.sh.example` | `.autoloop/config` と `.autoloop/verify.sh` の例 |
+| `examples/claude-code/autocycle.md` | Claude Code 用の、単体で動く `/autocycle` スキル |
+| `examples/qa/qa-screenshot.js` | 無人の QA 用の、決まったスクリーンショットのコマンド |
+| `examples/docker/` | テストの段階を持つ `Dockerfile`、許可方式の `.dockerignore`、`test-dockerignore.sh`、`compose.yaml`、`deploy.sh` の例 |
+| `tests/`, `scripts/test.sh` | スタブで動くテスト（docker・ネットワーク・本物のエージェントは使わない） |
+| `docs/` | [ホストへのインストール](docs/install-host.md)、[ループ](docs/container.md)、[プロジェクトへの入れ方](docs/adopting.md)（英語） |
+
+## 必要なもの
+
+| 部品 | 版 | 理由・注意 |
+|---|---|---|
+| Linux + systemd | ユーザーインスタンスと `loginctl enable-linger` が使える systemd | テンプレートのユニット（`autodeploy@.path/.service/.timer`）を、ログアウト中も自分のユーザーで動かす |
+| git（ホスト） | **2.39 以上** | エージェントの作業フォルダからの `file://` の fetch で、作業フォルダの設定から何も実行されないことを、この版以降で確かめている |
+| gitleaks | **v8.30.1**（`GITLEAKS_IMAGE` で固定。このスクリプトで使ってきた版） | ホストが push の前に履歴を調べる。コンテナの検証スクリプトでも `gitleaks git` を実行する |
+| Docker | **BuildKit**（23.0 から既定）と **Compose v2**（`docker compose`）が使える Docker Engine | Dockerfile の `RUN --network=none` には BuildKit が要る。例のデプロイは `docker compose` を使う。gitleaks は `docker run` で動かす |
+| Podman（Docker の代わり） | 試していない | `GITLEAKS_CMD`（`GITLEAKS_CMD <bare> <SHA>` で呼ばれるラッパー）と `PRUNE_CMD`（例: `podman image prune -f`）を設定し、デプロイコマンドで `podman compose` を使う。使う podman/buildah の版が `RUN --network=none` に従うかを確かめる |
+| ほかのホストのツール | `flock`（util-linux）。ホストに `jq` は要らない | |
+| 開発コンテナ | エージェントの CLI、git、`jq`、gitleaks（同じ版）、QA の例には node 18 以上 | ループとテストは `jq` を使う。テストは git 2.39.5・node 22 で通している |
+
+- 作業フォルダはホストからバインドマウントし、uid をホストのユーザーとそろえる。**docker のソケットと git の認証情報は、コンテナに入れない。**
+- リポジトリには、書き込み権限付きの deploy key を1つ（リポジトリごとに別。ホストにだけ置く）。
+- プロジェクトには、検証スクリプト、決まりごとに従うデプロイコマンド、テストを実行する本番ビルドが要る。[docs/adopting.md](docs/adopting.md) を参照。
+
+## インストール（要約）
+
+手順の全体は [docs/install-host.md](docs/install-host.md)。要約すると、ホストのユーザー（ここでは `deploy`、プロジェクトは `myapp`）で次を行う。
+
+```
+N=myapp
+B=$HOME/.local/share/autodeploy/$N.git
+# 1. このリポジトリ専用の deploy key と、ホスト専用の bare リポジトリ
+ssh-keygen -t ed25519 -N '' -C "autodeploy-$N" -f ~/.ssh/autodeploy_$N
+git init --bare "$B"
+git --git-dir="$B" remote add origin git@github.com:<owner>/<repo>.git
+git --git-dir="$B" config core.sshCommand "ssh -i $HOME/.ssh/autodeploy_$N -o IdentitiesOnly=yes"
+# 2. スクリプトとユニットは、レビューしたこのリポジトリのチェックアウトから置く(エージェントの作業フォルダからは置かない)
+install -m 755 host/bin/autodeploy.sh ~/bin/autodeploy.sh
+install -m 644 host/systemd/autodeploy@.* ~/.config/systemd/user/
+install -m 600 host/config/example.conf ~/.config/autodeploy/$N.conf   # そのあと値を直す
+# 3. 試す → 1回だけ手でデプロイする → 有効にする
+~/bin/autodeploy.sh $N --dry-run
+~/bin/autodeploy.sh $N --reviewed <SHA>
+systemctl --user daemon-reload
+systemctl --user enable --now autodeploy@$N.path autodeploy@$N.timer
+```
+
+開発コンテナでは、プロジェクトに `.autoloop/config` と `.autoloop/verify.sh` を置き、
+tmux の中で `MAX_CYCLES=1 container/autoloop.sh` から始める（[docs/container.md](docs/container.md)）。
+
+## 設定項目
+
+ホスト: `~/.config/autodeploy/<名前>.conf`（シェルとして読み込む。例は `host/config/example.conf`）。
+
+| 名前 | 必須 | 意味 |
+|---|---|---|
+| `REPO` | ○ | エージェントの作業フォルダ。path ユニットは `~/<名前>/.deploy/request` を見張る（違う場所なら上書きする） |
+| `PROD` | ○ | 本番用クローン。ここで `DEPLOY_CMD` を実行する |
+| `BARE` | ○ | ホスト専用の bare リポジトリ。push はここから |
+| `ALLOW` | ○ | レビューなしで変えてよいパス。`dir/` はその下すべて、`/` を含まないものはルート直下だけ、`/` を含むものはパス全体に当てる |
+| `GITLEAKS_IMAGE` | ○ | gitleaks のイメージ（版を固定する） |
+| `MIN_FREE_KB` | ○ | ビルド前に必要な空き容量（足りなければ `needs-human`） |
+| `DENY` | | ALLOW に当たっても、必ず人が見るパス。`/` を含まないパターンは、どの階層の同じ名前にも当たる |
+| `URL_CHECK_PATHS` | | ここに外部 URL が増えたら `needs-human`（git の pathspec。空なら確かめない） |
+| `DEPLOY_CMD` | | 既定 `deploy/deploy.sh`。`PROD` の中で `DEPLOY_CMD <SHA>` として実行する（空白で分ける。下を参照） |
+| `BRANCH` / `REMOTE` | | 既定 `main` / `origin` |
+| `DISK_PATH` | | 空き容量を見る場所（既定 `/`） |
+| `MAX_ATTEMPTS` | | 同じ SHA を試す回数（既定2） |
+| `MIN_INTERVAL` | | デプロイを試す最小の間隔（秒。既定60。早すぎる request は、timer が拾うまで待つ） |
+| `STATE_DIR` | | ロックと一時ファイル（既定 `~/.local/state/autodeploy/<名前>`。`REPO` と同じファイルシステムにする） |
+| `PRUNE_CMD` | | 成功後の掃除（既定 `docker builder prune -f --filter until=72h`。ホスト全体に効く） |
+| `GITLEAKS_CMD` | | gitleaks の `docker run` の代わり（テスト用） |
+
+`DEPLOY_CMD`・`PRUNE_CMD`・`GITLEAKS_CMD` は、**クォートせずに**実行する（`exec $DEPLOY_CMD "$SHA"`）。固定の引数付きのコマンドを書けるようにするため。
+値は空白で分けるだけで、シェルの構文（`;` `|` `&&` `>` `$(...)`、バッククォート、クォート）は**解釈されず**、そのまま引数になる。空白を含む引数も書けない。
+複雑なことはスクリプトにまとめ、そのスクリプトを指定する。クォートしないで済むのは、設定ファイルがホストにあり、あなたしか書けないから。
+これらの値を、作業フォルダの中身から作らないこと。
+
+ループ: リポジトリの `.autoloop/config`（または `AUTOLOOP_CONFIG`。例は `container/config.example`）。
+
+| 名前 | 必須 | 意味 |
+|---|---|---|
+| `AUTOLOOP_CYCLE_CMD` | ○ | 1サイクル。`</dev/null` で実行する。最後に `.deploy/cycle.json` を書くこと |
+| `AUTOLOOP_VERIFY_CMD` | ○ | 検証。`</dev/null` で、起動時と各サイクルのあとに実行する |
+| `AUTOLOOP_GUARD_FILES` | | 見張るリポジトリ内のパス（既定: Claude Code の設定と指示のファイル、`.autoloop`） |
+| `AUTOLOOP_GUARD_HOME_FILES` | | 見張る `$HOME` の下のパス（既定: `~/.claude` の設定・agents・skills・commands・プラグイン） |
+| `AUTOLOOP_GUARD_CLAUDE_JSON` | | `~/.claude.json` の権限に関わる項目も比べる（既定 `yes`） |
+| `AUTOLOOP_NAME` / `AUTOLOOP_BRANCH` | | メッセージに出す名前 / ブランチ（既定 `main`） |
+| `MAX_CYCLES` `RESULT_TIMEOUT` `POLL` | | 環境変数（または設定の `AUTOLOOP_*`）。既定は 5 サイクル・1200 秒・10 秒 |
+
+設定ファイル自身と `autoloop.sh` 自身は、一覧に関わらず必ず見張る。
+
+## 注意点
+
+- **デプロイスクリプトを変えた直後の1回は、古いスクリプトが動く。** `autodeploy.sh` が実行するのは、いま本番にあるコミットのデプロイスクリプト。
+  そのスクリプトが新しいコミットを merge して、自分自身を入れ替える。そのため、変更が効くのは次のデプロイから
+  （例のスクリプトが、すべてを `main()` の中で実行しているのも、このため）。
+- **`journalctl --user-unit` を使う。** ディストリビューションによっては（たとえば Oracle Linux）、`journalctl --user -u autodeploy@myapp` では何も出ない。
+  `journalctl --user-unit 'autodeploy@myapp'` なら読める。
+- `fail` と `needs-human` の SHA は処理済みになり、自動では試し直さない。原因を片付けてから `--reviewed` でデプロイするか、
+  次のサイクルで新しい SHA を作る。
+- 小さなホスト1台では、ループを同時に複数動かさない。ビルドは CPU・メモリ・docker のディスクを共有する。
+
+## 開発
+
+```
+make test     # または ./scripts/test.sh
+make lint     # すべての *.sh に shellcheck(CI では push と PR のたびに両方を実行する)
+```
+
+## ライセンス
+
+MIT。[LICENSE](LICENSE) を参照。脆弱性の報告は [SECURITY.md](SECURITY.md)。
+リポジトリ: <https://github.com/mmottyy/ai-autodeploy-loop>
