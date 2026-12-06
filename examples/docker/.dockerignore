@@ -1,0 +1,8 @@
+# Exclude everything, then let back in only what the Dockerfile's COPY lines use.
+# A denylist (".env", "*.pem", ...) silently lets every new file through; this way .env files, keys and
+# the agent's workspace files never reach the build context.
+# When you change a COPY line, change this file too. test-dockerignore.sh checks that the two agree.
+*
+!go.mod
+!*.go
+!web

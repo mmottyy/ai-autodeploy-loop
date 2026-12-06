@@ -1,0 +1,19 @@
+# Example compose file used by examples/docker/deploy.sh (adapt it to your stack).
+# The image is tagged with the deployed commit (deploy.sh passes APP_TAG), so a rollback can start
+# the previous SHA's image without rebuilding. Without APP_TAG (by hand), "latest" is used.
+services:
+  app:
+    build: .
+    image: myapp:${APP_TAG:-latest}
+    container_name: myapp
+    restart: unless-stopped
+    environment:
+      PORT: "8080"
+    # Not published on the host; a reverse proxy or tunnel container reaches it on the compose network
+    expose:
+      - "8080"
+    read_only: true
+    mem_limit: 128m
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
