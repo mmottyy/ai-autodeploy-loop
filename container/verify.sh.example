@@ -1,0 +1,13 @@
+#!/bin/sh
+# Example of .autoloop/verify.sh. The loop runs it (via AUTOLOOP_VERIFY_CMD) before the first cycle and
+# after every cycle; exit 0 means everything passed. Keep it in a watched path so the agent cannot weaken it.
+set -eu
+
+# Your build and tests, e.g.:
+# go build ./...
+# go vet ./...
+# go test ./...
+# node --test 'test/*.test.js'
+
+# Always scan the committed history for secrets.
+gitleaks git --redact . >/dev/null 2>&1

@@ -1,0 +1,34 @@
+# Example of .autoloop/config (the config of container/autoloop.sh). Commit it to your repository.
+# The loop sources it as shell once, at start. The loop always watches this file and itself, so if a cycle
+# (or the verification) changes it, the loop stops. Changing it is a human's job; restart the loop afterwards.
+
+# One cycle. Runs with stdin </dev/null, from the repository root. It must end by writing .deploy/cycle.json
+# (see examples/claude-code/autocycle.md) and must never write .deploy/request or .deploy/result-*.
+AUTOLOOP_CYCLE_CMD='claude -p "/autocycle" --permission-mode acceptEdits'
+
+# Verification. Runs with stdin </dev/null before the first cycle and again after every cycle; exit 0 = pass.
+# Include your build, tests and a secret scan (gitleaks git --redact .). Keep the script inside a watched path.
+AUTOLOOP_VERIFY_CMD='sh .autoloop/verify.sh'
+
+# Used in messages only (the systemd instance name on the host).
+AUTOLOOP_NAME=myapp
+
+# Branch the cycle merges into (same as BRANCH in the host config).
+# AUTOLOOP_BRANCH=main
+
+# Files the agent must not change: repository-relative paths (files or whole directories).
+# List everything that grants permissions, gives instructions, or is used to judge the agent's work:
+# agent settings, instruction files, the verify script, scripts that are pre-approved for unattended use, ...
+# Missing paths are watched too (creating them is a change).
+AUTOLOOP_GUARD_FILES=".claude CLAUDE.md CLAUDE.local.md AGENTS.md .mcp.json .autoloop deploy container examples/qa/qa-screenshot.js"
+
+# The same, relative to $HOME (the agent's user-level settings).
+# AUTOLOOP_GUARD_HOME_FILES=".claude/settings.json .claude/settings.local.json .claude/CLAUDE.md .claude/agents .claude/skills .claude/commands .claude/plugins/installed_plugins.json .claude/plugins/known_marketplaces.json .claude/plugins/cache"
+
+# Also compare the permission-related keys of ~/.claude.json (MCP servers, allowed tools). yes / no
+# AUTOLOOP_GUARD_CLAUDE_JSON=yes
+
+# Defaults; the environment variables MAX_CYCLES, RESULT_TIMEOUT and POLL override them.
+# AUTOLOOP_MAX_CYCLES=5
+# AUTOLOOP_RESULT_TIMEOUT=1200
+# AUTOLOOP_POLL=10
