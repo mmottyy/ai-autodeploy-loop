@@ -1,0 +1,530 @@
+#!/bin/sh
+# autodeploy.sh: check the SHA that the dev container wrote to .deploy/request, then push it and deploy it.
+# It holds no project-specific values. They come from ~/.config/autodeploy/<name>.conf (see host/config/example.conf).
+# Started by the per-user systemd units autodeploy@<name>.path / .timer -> autodeploy@<name>.service.
+# Install a reviewed copy to ~/bin/autodeploy.sh. Never run the copy inside the agent's workspace.
+#
+#   autodeploy.sh <name>                   ... handle .deploy/request (from systemd)
+#   autodeploy.sh <name> --dry-run         ... checks only. No result file, no push, no deploy. Logs the verdict
+#   autodeploy.sh <name> --reviewed <SHA>  ... a human reviewed the diff; deploy even if it touches paths outside ALLOW
+#
+# Contract:
+# - Deploying means running DEPLOY_CMD <SHA> inside the production clone (PROD). Exit code 0 means success.
+#   Image names, container names and rollback live in that command, not here.
+# - The only interface with the dev container is $REPO/.deploy/: request (written by the container)
+#   and result-<SHA> (written by this script).
+#
+# Safety rules:
+# - The workspace ($REPO) is writable by the agent in the container. Apart from a file:// fetch into
+#   the host-only bare repository ($BARE), never run git against $REPO (hooks, core.fsmonitor, ... would run here).
+# - Proceed automatically only if the history since the last deploy is linear, every path changed by every
+#   commit in it matches ALLOW and none matches DENY, no symlink or submodule changed, and no new external URL
+#   appeared under URL_CHECK_PATHS. Anything else is needs-human.
+# - Refuse a workspace whose .git is not a plain directory or uses alternates; fetch with fsck.
+# - Check that the SHA is the workspace head before counting attempts or contacting the remote, and keep
+#   MIN_INTERVAL seconds between attempts (a flood of made-up or real requests cannot flood the host or the remote).
+# - Config values are validated (numbers, absolute paths, ref names); errors exit with 2. Nothing is inherited
+#   from the environment.
+# - Read the config file only if we own it and nobody else can write to it.
+# - Accept only a 40-hex-digit SHA on the first line of request. Write results via a temp file + mv -T.
+# - Result JSON contains fixed messages and numbers only (file names go to journald, not to the result).
+set -eu
+
+SHA=""
+PREV=""
+DONE=0
+NAME=""
+MODE=request # request | dry-run | reviewed
+
+log() {
+  echo "autodeploy${NAME:+[$NAME]}: $*"
+}
+
+usage() {
+  echo "usage: autodeploy.sh <name> [--dry-run | --reviewed <SHA>]" >&2
+  exit 2
+}
+
+# Character classes are spelled out (no ranges such as a-f), so the result does not depend on the locale
+is_sha() {
+  case $1 in
+    *[!0123456789abcdef]* | "") return 1 ;;
+  esac
+  [ "${#1}" -eq 40 ]
+}
+
+# A git ref component we are willing to put into refspecs (no spaces, no "..", no leading "-")
+is_ref_name() {
+  case $1 in
+    "" | -* | *..* | *[!-._/0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz]*) return 1 ;;
+  esac
+  return 0
+}
+
+is_uint() {
+  case $1 in
+    "" | *[!0123456789]*) return 1 ;;
+  esac
+  return 0
+}
+
+config_error() {
+  log "config: $*" >&2
+  exit 2
+}
+
+# Read the config: a regular file we own, not writable by group or others
+load_config() {
+  conf=$HOME/.config/autodeploy/$NAME.conf
+  if [ -L "$conf" ] || [ ! -f "$conf" ]; then
+    log "config file $conf is missing (or is a symlink)" >&2
+    exit 2
+  fi
+  if [ "$(stat -c '%u' "$conf")" != "$(id -u)" ]; then
+    log "config file is not owned by us; not reading it" >&2
+    exit 2
+  fi
+  case $(stat -c '%a' "$conf") in
+    *[2367]? | *[2367]) # group or others can write
+      log "config file is writable by group or others; not reading it (chmod 600)" >&2
+      exit 2
+      ;;
+  esac
+  # Only the config file may set these (never inherit them from the environment)
+  unset REPO PROD BARE ALLOW DENY URL_CHECK_PATHS GITLEAKS_IMAGE GITLEAKS_CMD MIN_FREE_KB DISK_PATH \
+    MAX_ATTEMPTS MIN_INTERVAL STATE_DIR PRUNE_CMD DEPLOY_CMD BRANCH REMOTE
+  # shellcheck disable=SC1090 # the config path is only known at run time
+  . "$conf"
+
+  val="" # set through eval below (shellcheck does not look inside eval)
+  for v in REPO PROD BARE ALLOW GITLEAKS_IMAGE MIN_FREE_KB; do
+    eval "val=\${$v:-}"
+    if [ -z "$val" ]; then
+      config_error "the config file does not set $v"
+    fi
+  done
+  DENY=${DENY:-}
+  URL_CHECK_PATHS=${URL_CHECK_PATHS:-}
+  DISK_PATH=${DISK_PATH:-/}
+  MAX_ATTEMPTS=${MAX_ATTEMPTS:-2}
+  MIN_INTERVAL=${MIN_INTERVAL:-60}
+  STATE_DIR=${STATE_DIR:-$HOME/.local/state/autodeploy/$NAME}
+  PRUNE_CMD=${PRUNE_CMD:-docker builder prune -f --filter until=72h}
+  GITLEAKS_CMD=${GITLEAKS_CMD:-}
+  DEPLOY_CMD=${DEPLOY_CMD:-deploy/deploy.sh}
+  BRANCH=${BRANCH:-main}
+  REMOTE=${REMOTE:-origin}
+  if ! is_ref_name "$BRANCH" || ! is_ref_name "$REMOTE"; then
+    config_error "BRANCH or REMOTE contains characters we do not accept"
+  fi
+  # Numbers: a non-number would make the comparisons below silently false (and disable the check)
+  for v in MIN_FREE_KB MAX_ATTEMPTS MIN_INTERVAL; do
+    eval "val=\$$v"
+    is_uint "$val" || config_error "$v must be a non-negative integer"
+  done
+  # Paths: absolute; BARE also goes into docker run -v, which splits on ":" and ","
+  for v in REPO PROD BARE STATE_DIR DISK_PATH; do
+    eval "val=\$$v"
+    case $val in
+      /*) ;;
+      *) config_error "$v must be an absolute path" ;;
+    esac
+  done
+  case $BARE in
+    *[:,]*) config_error "BARE must not contain \":\" or \",\"" ;;
+  esac
+  if [ -z "$URL_CHECK_PATHS" ]; then
+    log "note: URL_CHECK_PATHS is empty, so new external URLs are not checked" >&2
+  fi
+  REQ_DIR=$REPO/.deploy
+  REQ=$REQ_DIR/request
+  WS_REF=refs/autodeploy/workspace-$BRANCH
+  UP_REF=refs/remotes/$REMOTE/$BRANCH
+}
+
+# Does the path match one of the patterns? "dir/" matches everything below it, a pattern without "/"
+# matches files at the repository root only, anything else is matched against the whole path.
+matches() { # matches <path> <space-separated patterns>
+  set -f
+  for p in $2; do
+    case $p in
+      */)
+        case $1 in "$p"*)
+          set +f
+          return 0
+          ;;
+        esac
+        ;;
+      */*)
+        # shellcheck disable=SC2254 # $p is meant to be a glob pattern
+        case $1 in $p)
+          set +f
+          return 0
+          ;;
+        esac
+        ;;
+      *)
+        # shellcheck disable=SC2254 # $p is meant to be a glob pattern
+        case $1 in
+          */*) ;;
+          $p)
+            set +f
+            return 0
+            ;;
+        esac
+        ;;
+    esac
+  done
+  set +f
+  return 1
+}
+
+# DENY is stricter than ALLOW: a pattern without "/" matches that file name at any depth
+# (DENY="Dockerfile" also catches sub/Dockerfile), so a misplaced copy does not slip through.
+is_denied() {
+  if matches "$1" "$DENY"; then
+    return 0
+  fi
+  base=${1##*/}
+  [ "$base" = "$1" ] && return 1
+  set -f
+  for p in $DENY; do
+    case $p in
+      */*) ;;
+      *)
+        # shellcheck disable=SC2254 # $p is meant to be a glob pattern
+        case $base in $p)
+          set +f
+          return 0
+          ;;
+        esac
+        ;;
+    esac
+  done
+  set +f
+  return 1
+}
+
+is_allowed() {
+  if is_denied "$1"; then
+    return 1
+  fi
+  matches "$1" "$ALLOW"
+}
+
+# needs a human: stop with needs-human, unless a human already reviewed this SHA (--reviewed)
+needs_review() { # needs_review <reason>
+  if [ "$MODE" = reviewed ]; then
+    log "--reviewed: a human reviewed this ($1), continuing"
+  else
+    finish needs-human "$1. Review, then deploy with --reviewed"
+  fi
+}
+
+# Do not pass the flock fd (9) to children (an ssh master connection must not keep holding the lock)
+bgit() {
+  git --git-dir="$BARE" "$@" 9>&-
+}
+
+# Write .deploy/result-<SHA>. status: ok | fail | needs-human. reason: fixed text and numbers only
+write_result() {
+  status=$1
+  reason=$2
+  DONE=1
+  log "result: $status ($reason) sha=$SHA prev=$PREV"
+  tmp=$(mktemp "$STATE_DIR/result.XXXXXX")
+  printf '{"sha":"%s","status":"%s","reason":"%s","prev":"%s","finished_at":"%s"}\n' \
+    "$SHA" "$status" "$reason" "$PREV" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$tmp"
+  chmod 644 "$tmp"
+  # Check again right before writing: .deploy or the result may have been swapped for a link or a directory
+  if [ -L "$REQ_DIR" ] || [ ! -d "$REQ_DIR" ] || [ -L "$REQ_DIR/result-$SHA" ] || [ -d "$REQ_DIR/result-$SHA" ]; then
+    log "the result location looks wrong; not writing it (see the line above in journald)"
+    rm -f "$tmp"
+    return 0
+  fi
+  mv -fT "$tmp" "$REQ_DIR/result-$SHA" || {
+    log "could not write the result"
+    rm -f "$tmp"
+  }
+}
+
+finish() {
+  if [ "$MODE" = dry-run ]; then
+    # Never write a result for a real request in dry-run (it would mark the SHA as done forever)
+    DONE=1
+    log "dry-run verdict: $1 ($2) sha=$SHA prev=$PREV (no result file written)"
+    exit 0
+  fi
+  write_result "$1" "$2"
+  exit 0
+}
+
+# Leave a result even if we stop unexpectedly (so the loop in the container does not wait for its timeout)
+# shellcheck disable=SC2329 # invoked via trap on_exit EXIT (line ~356)
+on_exit() {
+  code=$?
+  if [ "$DONE" -eq 0 ] && [ -n "$SHA" ] && [ "$MODE" != dry-run ]; then
+    write_result fail "autodeploy.sh stopped unexpectedly. Check journald" || true
+  fi
+  exit "$code"
+}
+
+# Read the first line of request (do not block if it was replaced by a FIFO). Logs go to stderr (journald)
+read_request() {
+  if [ -L "$REQ_DIR" ] || [ ! -d "$REQ_DIR" ]; then
+    log ".deploy is missing (or is a symlink); nothing to do" >&2
+    return 0
+  fi
+  if [ -L "$REQ" ] || [ ! -f "$REQ" ]; then
+    log "request is missing (or not a regular file); nothing to do" >&2
+    return 0
+  fi
+  timeout 5 head -c 200 "$REQ" 2>/dev/null | head -n 1 | tr -d '\r' || true
+}
+
+# Count attempts per SHA and give up after MAX_ATTEMPTS
+count_attempt() {
+  f=$STATE_DIR/attempts-$SHA
+  n=$(cat "$f" 2>/dev/null || echo 0)
+  n=$((n + 1))
+  echo "$n" >"$f"
+  if [ "$n" -gt "$MAX_ATTEMPTS" ]; then
+    log "$SHA was tried $MAX_ATTEMPTS times without writing a result; giving up (a human should look)"
+    DONE=1
+    exit 0
+  fi
+}
+
+# Unique external URLs (http:// https://) under URL_CHECK_PATHS at <rev>. Returns 1 if git grep fails.
+# -a: treat files with NUL bytes as text (with -I, one NUL byte would hide a file from this check)
+URL_RE='https?://[A-Za-z0-9._~:/?#@!$&*+,;=%-]+'
+list_urls() { # list_urls <rev> <output file>
+  rc=0
+  set -f
+  # shellcheck disable=SC2086 # the path list is split into words on purpose
+  bgit grep -a -h -o -E "$URL_RE" "$1" -- $URL_CHECK_PATHS >"$2.raw" || rc=$?
+  set +f
+  # git grep exits 1 for "no match"; anything higher is an error
+  if [ "$rc" -gt 1 ]; then
+    rm -f "$2.raw"
+    return 1
+  fi
+  LC_ALL=C sort -u "$2.raw" >"$2"
+  rm -f "$2.raw"
+}
+
+main() {
+  NAME=${1:-}
+  case $NAME in
+    "" | -* | *[!-0123456789abcdefghijklmnopqrstuvwxyz]*) usage ;;
+  esac
+  shift
+  case ${1:-} in
+    --dry-run) MODE=dry-run ;;
+    --reviewed)
+      MODE=reviewed
+      SHA=${2:-}
+      is_sha "$SHA" || usage
+      ;;
+    "") ;;
+    *) usage ;;
+  esac
+
+  load_config
+  mkdir -p "$STATE_DIR"
+  chmod 700 "$STATE_DIR"
+  exec 9>"$STATE_DIR/lock"
+  if ! flock -n 9; then
+    log "another autodeploy is running; nothing to do"
+    exit 0
+  fi
+
+  # Forget attempt counters of old SHAs
+  find "$STATE_DIR" -maxdepth 1 -name 'attempts-*' -mtime +30 -exec rm -f {} + 2>/dev/null || true
+
+  if [ "$MODE" != reviewed ]; then
+    line=$(read_request)
+    if ! is_sha "$line"; then
+      log "request is not a 40-digit lowercase hex SHA; ignoring it"
+      exit 0
+    fi
+    SHA=$line
+    if [ -e "$REQ_DIR/result-$SHA" ] || [ -L "$REQ_DIR/result-$SHA" ]; then
+      log "$SHA was already handled"
+      exit 0
+    fi
+  fi
+  trap on_exit EXIT
+  # dash does not run the EXIT trap when killed by a signal, so turn signals into exit
+  trap 'exit 143' TERM INT HUP
+  log "start: $SHA ($MODE)"
+
+  if [ ! -d "$BARE" ]; then
+    finish fail "the host-only bare repository does not exist. Check the installation steps"
+  fi
+
+  # 1. Take the workspace branch (fetch only; never run git inside the workspace).
+  # First, so that a made-up SHA costs one local fetch: no attempt counter, no remote access.
+  # Refuse a workspace whose object store borrows objects from elsewhere (alternates could pull other
+  # repositories' objects on this host into what we push). Checked with test(1), not with git.
+  if [ -L "$REPO/.git" ] || [ ! -d "$REPO/.git" ] || [ -e "$REPO/.git/objects/info/alternates" ] ||
+    [ -L "$REPO/.git/objects/info/alternates" ] || [ -L "$REPO/.git/objects" ]; then
+    finish fail "the workspace .git is not a plain directory, or it uses alternates. A human should check"
+  fi
+  if ! bgit -c fetch.fsckObjects=true fetch --quiet --no-tags --no-recurse-submodules "file://$REPO" "+refs/heads/$BRANCH:$WS_REF"; then
+    finish fail "could not fetch the workspace branch"
+  fi
+  head_sha=$(bgit rev-parse --verify --quiet "$WS_REF^{commit}" || true)
+  if [ "$head_sha" != "$SHA" ]; then
+    log "the workspace branch head is $head_sha"
+    finish fail "the SHA is not the head of the workspace branch"
+  fi
+
+  # Rate limit and attempt counter (requests only; dry-run and --reviewed are run by a human)
+  if [ "$MODE" = request ]; then
+    last=$STATE_DIR/last-attempt
+    if [ "$MIN_INTERVAL" -gt 0 ] && [ -f "$last" ]; then
+      age=$(($(date +%s) - $(stat -c %Y "$last")))
+      if [ "$age" -lt "$MIN_INTERVAL" ]; then
+        # No result: the request stays, and the timer picks it up later
+        DONE=1
+        log "the previous attempt was ${age}s ago (MIN_INTERVAL=$MIN_INTERVAL); leaving the request for later"
+        exit 0
+      fi
+    fi
+    count_attempt
+    touch "$last"
+  fi
+
+  # 0. Free disk space (before building; a human cleans up if it is low)
+  free_kb=$(df -Pk "$DISK_PATH" 2>/dev/null | awk 'NR==2 {print $4}')
+  case $free_kb in
+    "" | *[!0123456789]*) finish needs-human "could not check free disk space" ;;
+  esac
+  if [ "$free_kb" -lt "$MIN_FREE_KB" ]; then
+    finish needs-human "only $((free_kb / 1024))MB of free disk space ($((MIN_FREE_KB / 1024))MB required). Clean up, e.g. check docker system df"
+  fi
+
+  # 2. Did someone push to the remote first? (the remote branch must be an ancestor of what we push)
+  if ! bgit fetch --quiet --no-tags "$REMOTE" "+refs/heads/$BRANCH:$UP_REF"; then
+    finish fail "could not fetch the branch from the remote"
+  fi
+  if ! bgit merge-base --is-ancestor "$UP_REF" "$SHA"; then
+    finish needs-human "the remote branch has commits we do not have. Merge them in, then deploy by hand"
+  fi
+
+  # 3. What changed since the last deploy. Everything pushed is checked, not only the end result:
+  #    every commit in PREV..SHA, so a file added and removed again on the way is seen too.
+  PREV=$(git -C "$PROD" rev-parse HEAD 9>&-)
+  if ! bgit merge-base --is-ancestor "$PREV" "$SHA"; then
+    finish needs-human "the production commit is not an ancestor of the SHA"
+  fi
+  # 3a. Linear history only (a merge can bring in a second parent with history we never compared)
+  if ! merges=$(bgit rev-list --min-parents=2 "$PREV..$SHA"); then
+    finish fail "could not list the commits since the last deploy"
+  fi
+  if [ -n "$merges" ]; then
+    log "merge commits since the last deploy:"
+    printf '%s\n' "$merges" | sed 's/^/  /'
+    needs_review "merge commits since the last deploy"
+  fi
+  # 3b. Symbolic links and submodules (gitlinks): their targets are not covered by the path check
+  if ! raw=$(bgit log --raw --no-renames --no-abbrev --format= "$PREV..$SHA"); then
+    finish fail "could not list the changes since the last deploy"
+  fi
+  links=$(printf '%s\n' "$raw" | grep -E '^:(120000|160000) |^:[0-7]{6} (120000|160000) ' || true)
+  if [ -n "$links" ]; then
+    log "symbolic links or submodules changed:"
+    printf '%s\n' "$links" | sed 's/^/  /'
+    needs_review "symbolic links or submodules changed"
+  fi
+  # 3c. Every changed path of every commit must be in ALLOW (and not in DENY).
+  # -z lists every file; --no-renames checks both sides of a rename. If listing fails, do not let it through.
+  difffile=$(mktemp "$STATE_DIR/diff.XXXXXX")
+  if ! commits=$(bgit rev-list --reverse "$PREV..$SHA"); then
+    rm -f "$difffile"
+    finish fail "could not list the commits since the last deploy"
+  fi
+  for c in $commits; do
+    if ! bgit diff --name-only -z --no-renames "$c^" "$c" >>"$difffile"; then
+      rm -f "$difffile"
+      finish fail "could not list the changes since the last deploy"
+    fi
+  done
+  # A newline anywhere in the NUL-separated list means a file name contains one: needs a human
+  newlines=$(tr -cd '\n' <"$difffile" | wc -c)
+  names=$(tr '\000' '\n' <"$difffile" | LC_ALL=C sort -u)
+  rm -f "$difffile"
+  outside=""
+  if [ "$newlines" -ne 0 ]; then
+    outside="(a file name containing a newline)"
+  else
+    outside=$(printf '%s\n' "$names" | while IFS= read -r f; do
+      [ -z "$f" ] && continue
+      is_allowed "$f" || printf '%s\n' "$f"
+    done)
+  fi
+  if [ -n "$outside" ]; then
+    log "changes outside the allowlist (or in the denylist):"
+    printf '%s\n' "$outside" | sed 's/^/  /'
+    needs_review "files outside the allowlist changed"
+  fi
+
+  # 4. No new external URLs (only under URL_CHECK_PATHS)
+  if [ -n "$URL_CHECK_PATHS" ]; then
+    u_old=$STATE_DIR/urls-prev
+    u_new=$STATE_DIR/urls-new
+    if ! list_urls "$PREV" "$u_old" || ! list_urls "$SHA" "$u_new"; then
+      rm -f "$u_old" "$u_new"
+      finish fail "could not check external URLs"
+    fi
+    added=$(LC_ALL=C comm -13 "$u_old" "$u_new")
+    rm -f "$u_old" "$u_new"
+    if [ -n "$added" ]; then
+      log "new external URLs:"
+      printf '%s\n' "$added" | sed 's/^/  /'
+      needs_review "new external URLs (http:// https://) appeared"
+    fi
+  fi
+
+  # 5. Secret scanning (all history up to the SHA)
+  gl_ok=0
+  if [ -n "$GITLEAKS_CMD" ]; then
+    set -f # split on spaces only; no glob expansion
+    # shellcheck disable=SC2086 # split into command and arguments on purpose
+    $GITLEAKS_CMD "$BARE" "$SHA" 9>&- || gl_ok=$?
+    set +f
+  else
+    docker run --rm -v "$BARE:/repo:ro" "$GITLEAKS_IMAGE" git /repo --redact -v --log-opts="$SHA" 9>&- || gl_ok=$?
+  fi
+  if [ "$gl_ok" -ne 0 ]; then
+    finish fail "gitleaks found a secret (or could not run). Nothing was pushed"
+  fi
+
+  if [ "$MODE" = dry-run ]; then
+    finish dry-run "checks only; nothing was pushed or deployed"
+  fi
+
+  # 6. Push (an explicit SHA, never a force push)
+  if ! bgit push --quiet "$REMOTE" "$SHA:refs/heads/$BRANCH"; then
+    finish fail "push failed"
+  fi
+
+  # 7. Deploy (contract: DEPLOY_CMD <SHA> in PROD exits 0 on success and rolls back by itself on failure)
+  # DEPLOY_CMD comes from the host-only config. It is split on spaces on purpose (fixed arguments are fine);
+  # set -f stops glob expansion against file names in PROD, and shell syntax in it is never interpreted.
+  # shellcheck disable=SC2086 # split into command and arguments on purpose
+  if ! (set -f && cd "$PROD" && exec $DEPLOY_CMD "$SHA") 9>&-; then
+    finish fail "deploy failed (the deploy command should have rolled back). Check journald"
+  fi
+
+  # 8. Write the ok result first, then prune old build cache (a slow or failing prune keeps the result ok)
+  write_result ok "pushed and deployed"
+  set -f
+  # shellcheck disable=SC2086 # split into command and arguments on purpose
+  timeout 300 $PRUNE_CMD 9>&- || log "could not prune the build cache (the deploy itself succeeded)"
+  set +f
+  exit 0
+}
+
+main "$@"

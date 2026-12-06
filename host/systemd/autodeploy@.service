@@ -1,0 +1,18 @@
+# ~/.config/systemd/user/autodeploy@.service (template unit; the instance name is the project name)
+# Started by autodeploy@<name>.path (request written) and autodeploy@<name>.timer (every 5 minutes, as a safety net).
+# Config: ~/.config/autodeploy/<name>.conf. flock in autodeploy.sh prevents concurrent runs.
+# Logs go to journald: journalctl --user-unit 'autodeploy@<name>'
+# (on some distributions, e.g. Oracle Linux, `journalctl --user -u ...` shows nothing; use --user-unit).
+[Unit]
+Description=autodeploy (%i): check the requested SHA, push it and deploy it
+# Requests may come in bursts; do not let the start rate limit disable the path unit (handled SHAs exit at once)
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=%h/bin/autodeploy.sh %i
+# Upper bound including the build and the health wait (with no result, the loop in the container times out)
+TimeoutStartSec=15min
+# Stopping (including the timeout above) sends SIGTERM. Give the deploy command time to roll back
+TimeoutStopSec=5min
+NoNewPrivileges=yes

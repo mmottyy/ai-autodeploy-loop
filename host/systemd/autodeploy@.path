@@ -1,0 +1,16 @@
+# ~/.config/systemd/user/autodeploy@.path (template unit; the instance name is the project name)
+# Starts autodeploy@<name>.service when the dev container writes ~/<name>/.deploy/request.
+# If the workspace is not ~/<name>, override it with `systemctl --user edit autodeploy@<name>.path`:
+#   [Path]
+#   PathChanged=
+#   PathChanged=<workspace>/.deploy/request
+# (use the same directory as REPO in the config file).
+[Unit]
+Description=autodeploy (%i): watch .deploy/request
+
+[Path]
+PathChanged=%h/%i/.deploy/request
+Unit=autodeploy@%i.service
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,13 @@
+# ~/.config/systemd/user/autodeploy@.timer (template unit; the instance name is the project name)
+# Safety net for requests the path unit missed. Starts autodeploy@<name>.service every 5 minutes;
+# it handles a request that has no result yet (if a result exists, autodeploy.sh exits at once).
+[Unit]
+Description=autodeploy (%i): every 5 minutes, look for a request without a result
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=5min
+Unit=autodeploy@%i.service
+
+[Install]
+WantedBy=timers.target
