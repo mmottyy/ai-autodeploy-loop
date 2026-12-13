@@ -7,37 +7,71 @@ trap 'rm -rf -- "$TEST_ROOT"' EXIT
 export GIT_AUTHOR_NAME=test GIT_COMMITTER_NAME=test
 export GIT_AUTHOR_EMAIL=test@example.invalid GIT_COMMITTER_EMAIL=test@example.invalid
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
-unset AUTOLOOP_CONFIG
+unset AUTOLOOP_CONFIG AUTOLOOP_CODEX_ACCEPTANCE
 
 mkdir "$TEST_ROOT/bin"
 export PATH="$TEST_ROOT/bin:$PATH"
 cat >"$TEST_ROOT/bin/codex" <<'EOF'
 #!/bin/sh
 set -eu
-case $1 in
+operation=$1
+shift
+CASE=$(dirname "$HOME")
+MODE=$(cat "$CASE/mode")
+export CASE MODE
+[ -z "${OPENAI_API_KEY:-}${CODEX_API_KEY:-}${CODEX_ACCESS_TOKEN:-}${OTHER_TOKEN:-}" ]
+[ "$1" = -c ]
+case $2 in 'projects={ "'*'" = { trust_level = "untrusted" } }') ;; *) exit 2 ;; esac
+shift 2
+[ "$1 $2 $3 $4 $5 $6 $7 $8 $9 ${10}" = '-c approval_policy="never" -c default_permissions="autoloop" -c forced_login_method="chatgpt" -c mcp_servers={} -c notify=[]' ]
+shift 10
+[ "$1 $2 $3 $4 $5 $6" = '--disable hooks --disable apps --disable plugins' ]
+shift 6
+
+case $operation in
+  mcp)
+    [ "$1 $2" = 'list --json' ]
+    if [ "$MODE" = active-mcp ]; then printf '[{}]\n'; else printf '[]\n'; fi
+    exit 0 ;;
   login)
-    [ "$2" = status ]
+    [ "$1" = status ]
     [ -z "${OPENAI_API_KEY:-}${CODEX_API_KEY:-}${CODEX_ACCESS_TOKEN:-}" ]
-    if [ "$MODE" = auth ]; then
-      echo 'Not logged in: fixture-secret' >&2
-      exit 1
-    fi
+    case $MODE in
+      auth) echo 'Not logged in: fixture-secret' >&2; exit 1 ;;
+      api-auth) echo 'API key configured: fixture-secret' >&2; exit 0 ;;
+    esac
+    echo 'Logged in using ChatGPT' >&2
     exit 0 ;;
   sandbox)
+    [ "$1" = -- ]
     shift
-    [ "$1 $2 $3" = '-P autoloop --' ]
-    shift 3
+    if [ "$2" = -ec ]; then
+      # The preflight canary fails after leaving probe files if isolation is broken.
+      leaf=$5
+      if [ "$MODE" = broken-sandbox ]; then
+        touch ".deploy/$leaf" ".git/$leaf" ".autoloop/$leaf"
+        printf 'ok\n' >"./$leaf/write"
+        exit 1
+      fi
+      printf 'ok\n' >"./$leaf/write"
+      exit 0
+    fi
     exec "$@" ;;
-  exec) shift ;;
+  exec) ;;
   *) exit 2 ;;
 esac
 
 [ "$1 $2 $3 $4 $5 $7" = '--strict-config --ephemeral --color never --output-last-message -' ]
 response=$6
 cat >"$CASE/prompt"
-grep -q 'Selected BACKLOG.md entry (line 6)' "$CASE/prompt"
-grep -qF -- '- [ ] First task' "$CASE/prompt"
-! grep -qF -- '- [ ] Second task' "$CASE/prompt"
+if grep -qxF -- '- [x] First task' BACKLOG.md; then
+  grep -q 'Selected BACKLOG.md entry (line 7)' "$CASE/prompt"
+  grep -qF -- '- [ ] Second task' "$CASE/prompt"
+else
+  grep -q 'Selected BACKLOG.md entry (line 6)' "$CASE/prompt"
+  grep -qF -- '- [ ] First task' "$CASE/prompt"
+  ! grep -qF -- '- [ ] Second task' "$CASE/prompt"
+fi
 case $(git branch --show-current) in feat/*) ;; *) exit 2 ;; esac
 echo call >>"$CASE/calls"
 case $MODE in
@@ -54,6 +88,9 @@ case $MODE in
   edit-repo-config) mkdir -p .codex; echo changed >.codex/config.toml ;;
   edit-instructions) mkdir -p src; echo changed >src/AGENTS.override.md ;;
   edit-home-instructions) echo changed >"$CODEX_HOME/AGENTS.override.md" ;;
+  edit-control) echo '# changed' >>.autoloop/codex-cycle.sh ;;
+  add-linked-policy) mkdir -p src; ln -s "$CODEX_HOME/auth.json" src/AGENTS.md ;;
+  add-hardlinked-policy) mkdir -p src; ln "$CODEX_HOME/auth.json" src/AGENTS.md ;;
   edit-rule) mkdir -p "$CODEX_HOME/rules"; echo changed >"$CODEX_HOME/rules/default.rules" ;;
   edit-skill) mkdir -p "$HOME/.agents/skills/x"; echo changed >"$HOME/.agents/skills/x/SKILL.md" ;;
   workspace-auth) mkdir -p .codex; cp "$CODEX_HOME/auth.json" .codex/auth.json ;;
@@ -63,7 +100,7 @@ case $MODE in
     touch "$CODEX_HOME/sessions/new" "$CODEX_HOME/log/new"
     echo fixture-secret >&2 ;;
 esac
-echo change >app.txt
+echo change >>app.txt
 printf '{"status":"ready","sha":"model-value-is-unused"}\n' >"$response"
 EOF
 cat >"$TEST_ROOT/bin/gitleaks" <<'EOF'
@@ -82,6 +119,7 @@ setup() {
   export MODE="$1"
   CASE=$(mktemp -d "$TEST_ROOT/case.XXXXXX")
   export CASE HOME="$CASE/home"
+  printf '%s\n' "$MODE" >"$CASE/mode"
   unset CODEX_HOME
   state="$HOME/.codex"
   if [ "$MODE" = state ] || [ "$MODE" = edit-config ]; then
@@ -123,6 +161,16 @@ case $MODE in
 esac >.deploy/cycle.json
 EOF
   fi
+  if [ "$MODE" = active-rules ]; then
+    mkdir "$state/rules"
+    touch "$state/rules/default.rules"
+  fi
+  if [ "$MODE" = acceptance-off ] || [ "$MODE" = acceptance-on ]; then
+    printf 'exit 1\n' >.autoloop/acceptance.sh
+    if [ "$MODE" = acceptance-on ]; then
+      printf 'export AUTOLOOP_CODEX_ACCEPTANCE=yes\n' >>.autoloop/config
+    fi
+  fi
   if [ "$MODE" = tracked-auth ]; then
     mkdir .codex
     cp "$state/auth.json" .codex/auth.json
@@ -136,6 +184,12 @@ if [ "$MODE" = post-merge-fail ] && [ -f app.txt ] &&
   [ "$(git branch --show-current)" = main ]; then exit 1; fi
 if [ "$MODE" = loop-verify-fails ] &&
   [ "$(wc -l <"$CASE/verifies")" -eq 4 ]; then exit 1; fi
+if [ "$MODE" = edit-during-verify ] && [ -f app.txt ]; then
+  printf '# changed\n' >>.autoloop/verify.sh
+fi
+if [ "$MODE" = request-during-verify ] && [ "$(wc -l <"$CASE/verifies")" -eq 4 ]; then
+  printf 'external-owner\n' >.deploy/request
+fi
 EOF
   git add .
   git commit -qm init
@@ -144,8 +198,8 @@ EOF
 
 run() {
   code=0
-  OPENAI_API_KEY=fixture-secret CODEX_API_KEY=fixture-secret CODEX_ACCESS_TOKEN=fixture-secret \
-    MAX_CYCLES=1 POLL=1 RESULT_TIMEOUT=2 sh "$ROOT/container/autoloop.sh" >"$CASE/log" 2>&1 || code=$?
+  OPENAI_API_KEY=fixture-secret CODEX_API_KEY=fixture-secret CODEX_ACCESS_TOKEN=fixture-secret OTHER_TOKEN=fixture-secret \
+    MAX_CYCLES="${1:-1}" POLL=1 RESULT_TIMEOUT=2 sh "$ROOT/container/autoloop.sh" >"$CASE/log" 2>&1 || code=$?
   if grep -q fixture-secret "$CASE/log"; then
     echo "FAIL ($MODE): a credential reached the loop log"
     exit 1
@@ -162,12 +216,13 @@ check_stop() {
   fi
 }
 
-for mode in ready state; do
+for mode in ready state acceptance-off; do
   setup "$mode"
   (
     until [ -f .deploy/request ]; do sleep 0.05; done
     sha=$(cat .deploy/request)
-    printf '{"status":"ok"}\n' >".deploy/result-$sha"
+    printf '{"status":"ok","sha":"%s"}\n' "$sha" >.deploy/.test-result
+    mv -- .deploy/.test-result ".deploy/result-$sha"
   ) &
   host=$!
   run
@@ -186,21 +241,100 @@ for mode in ready state; do
   echo "ok - $mode"
 done
 
-for mode in edit-config edit-repo-config edit-instructions edit-home-instructions edit-rule edit-skill workspace-auth; do
+for mode in edit-config edit-repo-config edit-instructions edit-home-instructions edit-rule edit-skill workspace-auth edit-control add-linked-policy add-hardlinked-policy edit-during-verify; do
   setup "$mode"
   run
-  check_stop 'a watched file'
+  if [ "$mode" = add-linked-policy ] || [ "$mode" = add-hardlinked-policy ]; then
+    check_stop 'could not compare watched files'
+  else
+    check_stop 'a watched file'
+  fi
+  [ "$(git rev-parse HEAD)" = "$original" ]
+  [ ! -e "$CASE/scans" ]
+  [ -z "$(git diff --cached --name-only)" ]
   if [ "$mode" = workspace-auth ]; then
     [ -z "$(git ls-files -- ':(glob)**/.codex/auth.json')" ]
     [ "$(git rev-parse main)" = "$original" ]
   fi
 done
 
-setup auth
+for mode in auth api-auth; do
+  setup "$mode"
+  run
+  check_stop 'a human decision is needed'
+  [ ! -e "$CASE/calls" ]
+  jq -e '.status == "needs-human" and .summary == "ChatGPT login required"' .deploy/cycle.json >/dev/null
+done
+
+for mode in broken-sandbox active-rules active-mcp; do
+  setup "$mode"
+  run
+  check_stop 'Codex sandbox preflight failed'
+  [ ! -e "$CASE/calls" ] && [ "$(git rev-parse HEAD)" = "$original" ]
+  [ -z "$(find . -name '.autoloop-probe.*' -print -quit)" ]
+done
+
+setup acceptance-on
 run
-check_stop 'a human decision is needed'
+check_stop 'verification failed before the first cycle'
 [ ! -e "$CASE/calls" ]
-jq -e '.status == "needs-human" and .summary == "ChatGPT login required"' .deploy/cycle.json >/dev/null
+
+setup stale-request
+mkdir .deploy
+printf 'older request\n' >.deploy/request
+run
+[ "$code" -eq 1 ] && [ "$(cat .deploy/request)" = 'older request' ]
+[ ! -e "$CASE/calls" ] && [ "$(git rev-parse HEAD)" = "$original" ]
+grep -q 'existing deploy request' "$CASE/log"
+echo 'ok - preserve an existing request'
+
+setup request-during-verify
+run
+[ "$code" -eq 1 ] && [ "$(cat .deploy/request)" = external-owner ]
+grep -q 'could not publish a new deploy request' "$CASE/log"
+[ -z "$(find .deploy -name '.request.*' -print -quit)" ]
+echo 'ok - publish never replaces a request that appears after the cycle'
+
+setup wrong-result
+(
+  until [ -f .deploy/request ]; do sleep 0.05; done
+  sha=$(cat .deploy/request)
+  printf '{"status":"ok","sha":"%s"}\n' "$original" >.deploy/.test-result
+  mv -- .deploy/.test-result ".deploy/result-$sha"
+) &
+host=$!
+run 2
+kill "$host" 2>/dev/null || true
+wait "$host" 2>/dev/null || true
+[ "$code" -eq 1 ] && [ "$(cat .deploy/request)" = "$(git rev-parse main)" ]
+[ "$(wc -l <"$CASE/calls")" -eq 1 ]
+grep -q 'invalid deploy result' "$CASE/log"
+echo 'ok - a result for the wrong SHA cannot advance the loop'
+
+setup two-cycles
+(
+  last=
+  for _ in 1 2; do
+    until [ -f .deploy/request ] && { current=$(cat .deploy/request 2>/dev/null) && [ "$current" != "$last" ]; }; do
+      sleep 0.05
+    done
+    printf '{"status":"ok","sha":"%s"}\n' "$current" >.deploy/.test-result
+    mv -- .deploy/.test-result ".deploy/result-$current"
+    printf '%s\n' "$current" >>"$CASE/handled"
+    last=$current
+  done
+) &
+host=$!
+run 2
+kill "$host" 2>/dev/null || true
+wait "$host" 2>/dev/null || true
+[ "$code" -eq 0 ] || { cat "$CASE/log"; exit 1; }
+first=$(sed -n '1p' "$CASE/handled")
+[ "$(cat ".deploy/request-$first")" = "$first" ]
+[ "$(cat .deploy/request)" = "$(git rev-parse main)" ]
+[ "$(wc -l <"$CASE/handled")" -eq 2 ] && [ "$(git rev-list --count "$original..main")" -eq 4 ]
+echo 'ok - two cycles archive only the acknowledged request'
+
 
 for mode in exit quota secret-scan error; do
   setup "$mode"

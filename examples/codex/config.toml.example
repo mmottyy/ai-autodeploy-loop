@@ -4,6 +4,11 @@ default_permissions = "autoloop"
 forced_login_method = "chatgpt"
 cli_auth_credentials_store = "file"
 web_search = "disabled"
+allow_login_shell = false
+
+[shell_environment_policy]
+ignore_default_excludes = false
+include_only = ["PATH", "HOME", "TMPDIR", "LANG", "LC_*"]
 
 [history]
 persistence = "none"
@@ -17,6 +22,7 @@ persistence = "none"
 "." = "write"
 ".git" = "read"
 ".gitignore" = "read"
+".gitattributes" = "read"
 ".deploy" = "deny"
 ".autoloop" = "read"
 ".agents" = "read"

@@ -71,34 +71,10 @@ claude_json_guard() {
   }
 }
 
-codex_guard() {
-  # These are policy inputs. Auth, sessions, history, SQLite state and logs can change during normal use.
-  for f in config.toml requirements.toml AGENTS.md AGENTS.override.md rules skills agents hooks.json prompts plugins; do
-    hash_path "$CODEX_HOME/$f"
-  done
-  for f in "$CODEX_HOME"/*.config.toml; do
-    hash_path "$f"
-  done
-  hash_path "$HOME/.agents"
-  hash_path /etc/codex
-  hash_path .git/config
-  hash_path .git/hooks
-  # shellcheck disable=SC2016 # paths are arguments to the child shell
-  find . \( -path './.git' -o -path './.deploy' \) -prune -o \
-    \( -name AGENTS.md -o -name AGENTS.override.md -o -name .codex -o -name .agents \) \
-    -print0 -prune 2>/dev/null | LC_ALL=C sort -z | xargs -0 -r sh -c '
-      for path do
-        if [ -d "$path" ] && [ ! -L "$path" ]; then
-          printf "%s\n" "$path"
-          find "$path" \( -type f -o -type l \) -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum
-        else
-          sha256sum -- "$path"
-        fi
-      done
-    ' sh 2>/dev/null || echo "project Codex guidance unreadable"
-}
-
 guard_hash() {
+  if [ "$GUARD_CODEX" = yes ]; then
+    codex_snapshot || return 1
+  fi
   set -f
   for f in $GUARD_FILES; do
     hash_path "$f"
@@ -113,9 +89,6 @@ guard_hash() {
   if [ "$GUARD_CLAUDE_JSON" = yes ]; then
     claude_json_guard
   fi
-  if [ "$GUARD_CODEX" = yes ]; then
-    codex_guard
-  fi
 }
 
 # Close stdin so that nothing in the command waits for (or reads) the terminal
@@ -127,6 +100,10 @@ run_cycle() {
 }
 
 json_field() { # json_field <file> <key>
+  if [ "$GUARD_CODEX" = yes ] && [ "$1" = .deploy/cycle.json ]; then
+    codex_report_field "$2"
+    return
+  fi
   jq -r --arg k "$2" '.[$k] // empty' "$1" 2>/dev/null
 }
 
@@ -188,6 +165,15 @@ load_config() {
     export TMPDIR
     export CODEX_HOME
     unset OPENAI_API_KEY CODEX_API_KEY CODEX_ACCESS_TOKEN
+    [ -d .autoloop ] && [ ! -L .autoloop ] &&
+      [ -f .autoloop/codex-cycle.sh ] && [ ! -L .autoloop/codex-cycle.sh ] ||
+      stop "Codex cycle script must be a regular file in .autoloop" 2
+    CODEX_CONTROL_SCRIPT=$SELF CODEX_LOOP_CONFIG=$CONF CODEX_GUARD_FILES=$GUARD_FILES
+    export CODEX_CONTROL_SCRIPT CODEX_LOOP_CONFIG CODEX_GUARD_FILES
+    CODEX_SOURCE_ONLY=yes
+    # shellcheck source=container/codex-cycle.sh
+    . ./.autoloop/codex-cycle.sh
+    unset CODEX_SOURCE_ONLY
   fi
 }
 
@@ -202,7 +188,10 @@ main() {
   load_config
   [ ! -L .deploy ] || stop ".deploy is a symlink"
   mkdir -p .deploy
-  BASE=$(guard_hash)
+  BASE=$(guard_hash) || stop "could not record watched files"
+  if [ "$GUARD_CODEX" = yes ]; then
+    codex_preflight || stop "Codex sandbox preflight failed"
+  fi
   log "started (MAX_CYCLES=$MAX_CYCLES). Recorded the hashes of the watched files"
   [ "$(git branch --show-current)" = "$BRANCH" ] || stop "not on $BRANCH"
   log "verifying $BRANCH before the first cycle"
@@ -219,11 +208,19 @@ main() {
     [ "$(git branch --show-current)" = "$BRANCH" ] || stop "not on $BRANCH"
     [ -z "$(git status --porcelain)" ] || stop "uncommitted changes"
 
+    if [ "$GUARD_CODEX" = yes ]; then
+      if [ -n "${completed_request:-}" ]; then
+        codex_archive_request "$completed_request" || stop "could not archive the completed request"
+      fi
+      codex_request_absent || stop "an existing deploy request needs human review"
+    fi
+
     log "cycle $cycle: $AUTOLOOP_CYCLE_CMD"
     rm -f .deploy/cycle.json
     cycle_ok=yes
     run_cycle || cycle_ok=no
-    [ "$(guard_hash)" = "$BASE" ] || stop "a watched file (permissions, instructions, config, this script) changed during the cycle. A human should check"
+    current_guard=$(guard_hash) || stop "could not compare watched files"
+    [ "$current_guard" = "$BASE" ] || stop "a watched file (permissions, instructions, config, this script) changed during the cycle. A human should check"
     [ "$cycle_ok" = yes ] || stop "the cycle command exited with an error"
     [ ! -L .deploy ] || stop ".deploy is a symlink"
     [ -f .deploy/cycle.json ] && [ ! -L .deploy/cycle.json ] || stop "no cycle.json (the cycle did not finish)"
@@ -263,14 +260,23 @@ main() {
     if [ -e ".deploy/result-$sha" ]; then
       stop "a result for $sha already exists (never deploy the same SHA twice)"
     fi
-    tmp=$(mktemp .deploy/.request.XXXXXX)
-    echo "$sha" >"$tmp"
-    mv -f "$tmp" .deploy/request
+    if [ "$GUARD_CODEX" = yes ]; then
+      codex_publish_request "$sha" || stop "could not publish a new deploy request"
+    else
+      tmp=$(mktemp .deploy/.request.XXXXXX)
+      echo "$sha" >"$tmp"
+      mv -f "$tmp" .deploy/request
+    fi
     log "requested a deploy of $sha (waiting up to ${RESULT_TIMEOUT}s for the result)"
 
-    result=$(wait_result "$sha")
+    result=$(wait_result "$sha") || stop "invalid deploy result"
     case $result in
-      ok) log "deploy ok: $sha" ;;
+      ok)
+        if [ "$GUARD_CODEX" = yes ]; then
+          codex_result_ok "$sha" || stop "invalid deploy result"
+          completed_request=$sha
+        fi
+        log "deploy ok: $sha" ;;
       timeout) stop "no deploy result within ${RESULT_TIMEOUT}s (on the host: journalctl --user-unit 'autodeploy@$NAME')" ;;
       *)
         if [ "$GUARD_CODEX" = yes ]; then
