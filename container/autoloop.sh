@@ -27,7 +27,8 @@ log() {
 
 stop() {
   log "stopping: $1"
-  if [ -f .deploy/cycle.json ]; then
+  if [ "${GUARD_CODEX:-no}" != yes ] && [ ! -L .deploy ] &&
+    [ -f .deploy/cycle.json ] && [ ! -L .deploy/cycle.json ]; then
     log "cycle.json: $(cat .deploy/cycle.json)"
   fi
   exit "${2:-1}"
@@ -70,6 +71,33 @@ claude_json_guard() {
   }
 }
 
+codex_guard() {
+  # These are policy inputs. Auth, sessions, history, SQLite state and logs can change during normal use.
+  for f in config.toml requirements.toml AGENTS.md AGENTS.override.md rules skills agents hooks.json prompts plugins; do
+    hash_path "$CODEX_HOME/$f"
+  done
+  for f in "$CODEX_HOME"/*.config.toml; do
+    hash_path "$f"
+  done
+  hash_path "$HOME/.agents"
+  hash_path /etc/codex
+  hash_path .git/config
+  hash_path .git/hooks
+  # shellcheck disable=SC2016 # paths are arguments to the child shell
+  find . \( -path './.git' -o -path './.deploy' \) -prune -o \
+    \( -name AGENTS.md -o -name AGENTS.override.md -o -name .codex -o -name .agents \) \
+    -print0 -prune 2>/dev/null | LC_ALL=C sort -z | xargs -0 -r sh -c '
+      for path do
+        if [ -d "$path" ] && [ ! -L "$path" ]; then
+          printf "%s\n" "$path"
+          find "$path" \( -type f -o -type l \) -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum
+        else
+          sha256sum -- "$path"
+        fi
+      done
+    ' sh 2>/dev/null || echo "project Codex guidance unreadable"
+}
+
 guard_hash() {
   set -f
   for f in $GUARD_FILES; do
@@ -84,6 +112,9 @@ guard_hash() {
   hash_path "$SELF"
   if [ "$GUARD_CLAUDE_JSON" = yes ]; then
     claude_json_guard
+  fi
+  if [ "$GUARD_CODEX" = yes ]; then
+    codex_guard
   fi
 }
 
@@ -139,6 +170,25 @@ load_config() {
   GUARD_FILES=${AUTOLOOP_GUARD_FILES-.claude CLAUDE.md CLAUDE.local.md AGENTS.md .mcp.json .autoloop}
   GUARD_HOME_FILES=${AUTOLOOP_GUARD_HOME_FILES-.claude/settings.json .claude/settings.local.json .claude/CLAUDE.md .claude/agents .claude/skills .claude/commands .claude/plugins/installed_plugins.json .claude/plugins/known_marketplaces.json .claude/plugins/cache}
   GUARD_CLAUDE_JSON=${AUTOLOOP_GUARD_CLAUDE_JSON:-yes}
+  GUARD_CODEX=${AUTOLOOP_GUARD_CODEX:-no}
+  if [ "$GUARD_CODEX" = yes ]; then
+    CODEX_HOME=$(realpath -m -- "${CODEX_HOME:-$HOME/.codex}")
+    case "$CODEX_HOME/" in
+      "$top/"* | /) stop "CODEX_HOME must be outside the workspace" 2 ;;
+    esac
+    case "$top/" in
+      "$CODEX_HOME/"*) stop "the workspace must be outside CODEX_HOME" 2 ;;
+    esac
+    [ -f "$CODEX_HOME/config.toml" ] || stop "Codex config.toml is missing" 2
+    [ -z "$(git ls-files -- ':(glob)**/.codex/auth.json')" ] || stop "Codex credentials are tracked by Git" 2
+    # Only the CLI's private temp dir is writable via :tmpdir, even if the caller set TMPDIR broadly.
+    TMPDIR=$(mktemp -d /tmp/autoloop-codex.XXXXXX)
+    trap 'rm -rf -- "$TMPDIR"' EXIT
+    trap 'exit 130' HUP INT TERM
+    export TMPDIR
+    export CODEX_HOME
+    unset OPENAI_API_KEY CODEX_API_KEY CODEX_ACCESS_TOKEN
+  fi
 }
 
 main() {
@@ -148,7 +198,9 @@ main() {
     exit 2
   }
   cd "$top"
+  top=$(pwd -P)
   load_config
+  [ ! -L .deploy ] || stop ".deploy is a symlink"
   mkdir -p .deploy
   BASE=$(guard_hash)
   log "started (MAX_CYCLES=$MAX_CYCLES). Recorded the hashes of the watched files"
@@ -169,23 +221,29 @@ main() {
 
     log "cycle $cycle: $AUTOLOOP_CYCLE_CMD"
     rm -f .deploy/cycle.json
-    if ! run_cycle; then
-      stop "the cycle command exited with an error"
-    fi
+    cycle_ok=yes
+    run_cycle || cycle_ok=no
     [ "$(guard_hash)" = "$BASE" ] || stop "a watched file (permissions, instructions, config, this script) changed during the cycle. A human should check"
-    [ -f .deploy/cycle.json ] || stop "no cycle.json (the cycle did not finish)"
+    [ "$cycle_ok" = yes ] || stop "the cycle command exited with an error"
+    [ ! -L .deploy ] || stop ".deploy is a symlink"
+    [ -f .deploy/cycle.json ] && [ ! -L .deploy/cycle.json ] || stop "no cycle.json (the cycle did not finish)"
+    jq -es 'length == 1 and (.[0] | type == "object")' .deploy/cycle.json >/dev/null 2>&1 ||
+      stop "invalid cycle.json"
 
-    status=$(json_field .deploy/cycle.json status)
+    status=$(json_field .deploy/cycle.json status) || stop "invalid cycle.json"
     case $status in
       ready) ;;
       no-work) stop "nothing to do (the backlog is empty)" 0 ;;
       test-failed) stop "tests kept failing" ;;
       needs-dependency) stop "a new dependency is needed (ask a human first)" ;;
       needs-human) stop "a human decision is needed" ;;
-      *) stop "the cycle did not end with ready: ${status:-none}" ;;
+      error) stop "the cycle reported an error" ;;
+      *)
+        [ "$GUARD_CODEX" != yes ] || stop "invalid cycle status"
+        stop "the cycle did not end with ready: ${status:-none}" ;;
     esac
 
-    sha=$(json_field .deploy/cycle.json sha)
+    sha=$(json_field .deploy/cycle.json sha) || stop "invalid cycle.json"
     is_sha "$sha" || stop "the sha in cycle.json is not 40 hex digits"
     [ "$(git rev-parse "$BRANCH")" = "$sha" ] || stop "the sha in cycle.json is not the head of $BRANCH"
     [ "$(git branch --show-current)" = "$BRANCH" ] || stop "not on $BRANCH after the cycle"
@@ -195,6 +253,12 @@ main() {
     verify || stop "verification in the loop failed (the agent reported success)"
     # The tests that just ran are agent-written code; did they change a watched file?
     [ "$(guard_hash)" = "$BASE" ] || stop "a watched file changed during verification. A human should check"
+    [ ! -L .deploy ] || stop ".deploy is a symlink"
+    if [ "$(git branch --show-current)" != "$BRANCH" ] ||
+      [ "$(git rev-parse HEAD)" != "$sha" ] ||
+      [ -n "$(git status --porcelain)" ]; then
+      stop "verification changed the branch, head or working tree"
+    fi
 
     if [ -e ".deploy/result-$sha" ]; then
       stop "a result for $sha already exists (never deploy the same SHA twice)"
@@ -208,7 +272,14 @@ main() {
     case $result in
       ok) log "deploy ok: $sha" ;;
       timeout) stop "no deploy result within ${RESULT_TIMEOUT}s (on the host: journalctl --user-unit 'autodeploy@$NAME')" ;;
-      *) stop "deploy result is $result: $(json_field ".deploy/result-$sha" reason)" ;;
+      *)
+        if [ "$GUARD_CODEX" = yes ]; then
+          case $result in
+            fail | needs-human) stop "deploy result is $result (check the host journal)" ;;
+            *) stop "invalid deploy result" ;;
+          esac
+        fi
+        stop "deploy result is $result: $(json_field ".deploy/result-$sha" reason)" ;;
     esac
   done
 }

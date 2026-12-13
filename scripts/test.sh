@@ -21,6 +21,7 @@ run() { # run <name> <command...>
 
 run autodeploy sh tests/test-autodeploy.sh
 run autoloop sh tests/test-autoloop.sh
+run codex-stub sh tests/test-codex.sh
 run deploy-example sh tests/test-deploy-example.sh
 run dockerignore sh tests/test-dockerignore.sh
 run check-private sh tests/test-check-private.sh

@@ -1,0 +1,9 @@
+# Install as .autoloop/config. See docs/codex.md for the container and ChatGPT login.
+AUTOLOOP_CYCLE_CMD='sh .autoloop/codex-cycle.sh'
+AUTOLOOP_VERIFY_CMD='codex sandbox -P autoloop -- sh .autoloop/verify.sh >/dev/null 2>&1'
+export AUTOLOOP_VERIFY_CMD
+
+AUTOLOOP_NAME=myapp
+# AUTOLOOP_BRANCH=main
+AUTOLOOP_GUARD_CODEX=yes
+AUTOLOOP_GUARD_FILES=".claude CLAUDE.md CLAUDE.local.md AGENTS.md .mcp.json .autoloop .github .gitignore .gitleaks.toml .gitleaksignore deploy container"

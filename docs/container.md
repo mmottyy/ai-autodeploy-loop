@@ -53,7 +53,7 @@ repository root.
 - It **never** reads or writes `.deploy/request` or `.deploy/result-*`.
 - It does not change any watched file.
 
-`examples/claude-code/autocycle.md` is a self-contained skill that follows this contract.
+The [Claude Code skill](../examples/claude-code/autocycle.md) and the [Codex cycle](codex.md) both follow this contract.
 
 ## The guard (watched files)
 
@@ -66,6 +66,8 @@ Any difference stops the loop **before** a request is written.
 - `AUTOLOOP_GUARD_HOME_FILES`: paths under `$HOME` (the agent's user-level settings).
 - `AUTOLOOP_GUARD_CLAUDE_JSON=yes`: the permission-related keys of `~/.claude.json` (MCP servers, allowed tools),
   ignoring counters that change on every start.
+- `AUTOLOOP_GUARD_CODEX=yes`: enable the additional Codex policy checks against the effective `CODEX_HOME`,
+  project instructions, settings and skills. See the [Codex guide](codex.md) for the watched paths and log behavior.
 - Always, whatever the lists say: the config file itself and `autoloop.sh` itself.
 
 The loop reads its config once, at start, and runs from a function body that the shell has fully read, so edits to

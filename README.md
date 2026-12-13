@@ -9,6 +9,9 @@ deploying, deciding what may go out) kept on the host, outside the agent's reach
 It is a small set of POSIX shell scripts and systemd units, extracted from a real single-host setup
 (a dev container and production on the same small VM) where the whole chain has completed cycles with no human action.
 
+Choose Claude Code or OpenAI Codex CLI through `AUTOLOOP_CYCLE_CMD`. Codex uses `codex exec` and ChatGPT account
+sign-in. See [Codex setup on Oracle Linux 8/9 and OCI Ampere ARM64](docs/codex.md) or the [Japanese guide](docs/codex.ja.md).
+
 ---
 
 ## Read this first: risks
@@ -119,6 +122,7 @@ only after its own verification passes.
 | `container/autoloop.sh` | the loop in the dev container |
 | `container/config.example` `verify.sh.example` | examples of `.autoloop/config` and `.autoloop/verify.sh` |
 | `examples/claude-code/autocycle.md` | a self-contained `/autocycle` skill for Claude Code |
+| `container/config.codex.example`, `container/codex-cycle.sh`, `examples/codex/` | Codex loop config, cycle runner, instructions, sandbox profile and development image |
 | `examples/qa/qa-screenshot.js` | a fixed screenshot command for unattended QA |
 | `examples/docker/` | `Dockerfile` with a test stage, allowlist `.dockerignore`, `test-dockerignore.sh`, `compose.yaml`, an example `deploy.sh` |
 | `tests/`, `scripts/test.sh` | tests with stubs (no docker, no network, no real agent) |
@@ -206,6 +210,7 @@ Loop: `.autoloop/config` in the repository (or `AUTOLOOP_CONFIG`; see `container
 | `AUTOLOOP_GUARD_FILES` | | repository paths to watch (default: Claude Code settings and instruction files, `.autoloop`) |
 | `AUTOLOOP_GUARD_HOME_FILES` | | paths under `$HOME` to watch (default: `~/.claude` settings, agents, skills, commands, plugins) |
 | `AUTOLOOP_GUARD_CLAUDE_JSON` | | also compare permission keys of `~/.claude.json` (default `yes`) |
+| `AUTOLOOP_GUARD_CODEX` | | watch Codex policy inputs and use fixed loop diagnostics (default `no`, enabled in the Codex example) |
 | `AUTOLOOP_NAME` / `AUTOLOOP_BRANCH` | | name used in messages / branch (default `main`) |
 | `MAX_CYCLES` `RESULT_TIMEOUT` `POLL` | | environment variables (or `AUTOLOOP_*` in the config): 5 cycles, 1200 s, 10 s |
 

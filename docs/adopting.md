@@ -10,6 +10,7 @@ What is generic (this repository) and what each project writes itself.
 | `host/systemd/autodeploy@.path` `.service` `.timer` | the host's `~/.config/systemd/user/` |
 | `container/autoloop.sh` | your repository (for example `scripts/autoloop.sh`), or a checkout of this repository |
 | `examples/claude-code/autocycle.md` | `.claude/skills/autocycle/SKILL.md`, adapted |
+| `container/codex-cycle.sh`, `examples/codex/` | the [Codex setup](codex.md) installs these when using Codex |
 | `examples/qa/qa-screenshot.js` | optional; adapt the constants (port, start command) |
 | `examples/docker/test-dockerignore.sh` | optional; run it in your tests |
 

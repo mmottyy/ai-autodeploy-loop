@@ -9,6 +9,9 @@ AI のコーディングエージェントが、バックログから1項目を�
 POSIX シェルのスクリプトと systemd のユニットだけでできている。開発コンテナと本番が同じ小さな VM に同居する実際の環境から切り出したもので、
 その環境では、一連の流れが人の操作なしで最後まで通っている。
 
+`AUTOLOOP_CYCLE_CMD` で Claude Code と OpenAI Codex CLI を切り替えられる。Codex は ChatGPT アカウントで
+認証し、`codex exec` で動かす。[Oracle Linux 8/9・OCI Ampere ARM64 での導入手順](docs/codex.ja.md)（[英語版](docs/codex.md)）。
+
 ---
 
 ## 最初に読むこと: 危険性
@@ -112,6 +115,7 @@ request はループが自分で検証を通してから書く。
 | `container/autoloop.sh` | 開発コンテナのループ |
 | `container/config.example` `verify.sh.example` | `.autoloop/config` と `.autoloop/verify.sh` の例 |
 | `examples/claude-code/autocycle.md` | Claude Code 用の、単体で動く `/autocycle` スキル |
+| `container/config.codex.example`、`container/codex-cycle.sh`、`examples/codex/` | Codex 用のループ設定、サイクル実行、指示、サンドボックスと開発イメージ |
 | `examples/qa/qa-screenshot.js` | 無人の QA 用の、決まったスクリーンショットのコマンド |
 | `examples/docker/` | テストの段階を持つ `Dockerfile`、許可方式の `.dockerignore`、`test-dockerignore.sh`、`compose.yaml`、`deploy.sh` の例 |
 | `tests/`, `scripts/test.sh` | スタブで動くテスト（docker・ネットワーク・本物のエージェントは使わない） |
@@ -196,6 +200,7 @@ tmux の中で `MAX_CYCLES=1 container/autoloop.sh` から始める（[docs/cont
 | `AUTOLOOP_GUARD_FILES` | | 見張るリポジトリ内のパス（既定: Claude Code の設定と指示のファイル、`.autoloop`） |
 | `AUTOLOOP_GUARD_HOME_FILES` | | 見張る `$HOME` の下のパス（既定: `~/.claude` の設定・agents・skills・commands・プラグイン） |
 | `AUTOLOOP_GUARD_CLAUDE_JSON` | | `~/.claude.json` の権限に関わる項目も比べる（既定 `yes`） |
+| `AUTOLOOP_GUARD_CODEX` | | Codex のポリシーファイルを監視し、ループの診断を固定文言にする（既定 `no`、Codex の例では有効） |
 | `AUTOLOOP_NAME` / `AUTOLOOP_BRANCH` | | メッセージに出す名前 / ブランチ（既定 `main`） |
 | `MAX_CYCLES` `RESULT_TIMEOUT` `POLL` | | 環境変数（または設定の `AUTOLOOP_*`）。既定は 5 サイクル・1200 秒・10 秒 |
 

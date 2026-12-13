@@ -1,0 +1,10 @@
+# Development image for the rootless Podman setup in docs/codex.md.
+FROM ghcr.io/gitleaks/gitleaks:v8.30.1 AS gitleaks
+FROM docker.io/library/node:24-bookworm-slim
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates git jq bubblewrap \
+    && rm -rf /var/lib/apt/lists/* \
+    && npm install --global @openai/codex@0.177.4 \
+    && codex --version
+COPY --from=gitleaks /usr/bin/gitleaks /usr/local/bin/gitleaks
+WORKDIR /workspace
