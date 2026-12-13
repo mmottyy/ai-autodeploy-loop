@@ -1,6 +1,5 @@
 # Install in the dedicated CODEX_HOME, outside the workspace. Keep project config untrusted.
 approval_policy = "never"
-default_permissions = "autoloop"
 forced_login_method = "chatgpt"
 cli_auth_credentials_store = "file"
 web_search = "disabled"
@@ -12,37 +11,3 @@ include_only = ["PATH", "HOME", "TMPDIR", "LANG", "LC_*"]
 
 [history]
 persistence = "none"
-
-[permissions.autoloop.filesystem]
-":minimal" = "read"
-":tmpdir" = "write"
-"/usr/local" = "read"
-
-[permissions.autoloop.filesystem.":workspace_roots"]
-"." = "write"
-".git" = "read"
-".gitignore" = "read"
-".gitattributes" = "read"
-".deploy" = "deny"
-".autoloop" = "read"
-".agents" = "read"
-".codex" = "read"
-".aws" = "read"
-"AGENTS.md" = "read"
-"AGENTS.override.md" = "read"
-"BACKLOG.md" = "read"
-
-[permissions.autoloop.network]
-enabled = false
-
-[permissions.autoloop-acceptance.filesystem]
-":minimal" = "read"
-":tmpdir" = "write"
-"/usr/local" = "read"
-
-[permissions.autoloop-acceptance.filesystem.":workspace_roots"]
-"." = "read"
-".deploy" = "deny"
-
-[permissions.autoloop-acceptance.network]
-enabled = false

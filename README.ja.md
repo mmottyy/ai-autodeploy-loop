@@ -115,7 +115,7 @@ request はループが自分で検証を通してから書く。
 | `container/autoloop.sh` | 開発コンテナのループ |
 | `container/config.example` `verify.sh.example` | `.autoloop/config` と `.autoloop/verify.sh` の例 |
 | `examples/claude-code/autocycle.md` | Claude Code 用の、単体で動く `/autocycle` スキル |
-| `container/config.codex.example`、`container/codex-cycle.sh`、`examples/codex/` | Codex 用のループ設定、サイクル実行、指示、サンドボックスと開発イメージ |
+| `container/config.codex.example`、`container/codex-cycle.sh`、`examples/codex/` | Codex 用のループ設定、サイクル実行、指示、CLI 設定と Docker 開発イメージ |
 | `examples/qa/qa-screenshot.js` | 無人の QA 用の、決まったスクリーンショットのコマンド |
 | `examples/docker/` | テストの段階を持つ `Dockerfile`、許可方式の `.dockerignore`、`test-dockerignore.sh`、`compose.yaml`、`deploy.sh` の例 |
 | `tests/`, `scripts/test.sh` | スタブで動くテスト（docker・ネットワーク・本物のエージェントは使わない） |

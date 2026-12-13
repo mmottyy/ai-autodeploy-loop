@@ -7,7 +7,7 @@ trap 'rm -rf -- "$TEST_ROOT"' EXIT
 export GIT_AUTHOR_NAME=test GIT_COMMITTER_NAME=test
 export GIT_AUTHOR_EMAIL=test@example.invalid GIT_COMMITTER_EMAIL=test@example.invalid
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
-unset AUTOLOOP_CONFIG AUTOLOOP_CODEX_ACCEPTANCE AUTOLOOP_CODEX_ACCEPTANCE_DEPS AUTOLOOP_CODEX_TIMEOUT
+unset AUTOLOOP_CONFIG AUTOLOOP_CODEX_TIMEOUT
 
 mkdir "$TEST_ROOT/bin"
 export PATH="$TEST_ROOT/bin:$PATH"
@@ -24,8 +24,8 @@ export CASE MODE
 [ "$1" = -c ]
 case $2 in 'projects={ "'*'" = { trust_level = "untrusted" } }') ;; *) exit 2 ;; esac
 shift 2
-[ "$1 $2 $3 $4 $5 $6 $7 $8 $9 ${10}" = '-c approval_policy="never" -c default_permissions="autoloop" -c forced_login_method="chatgpt" -c mcp_servers={} -c notify=[]' ]
-shift 10
+[ "$1 $2 $3 $4 $5 $6 $7 $8" = '-c approval_policy="never" -c forced_login_method="chatgpt" -c mcp_servers={} -c notify=[]' ]
+shift 8
 [ "$1 $2 $3 $4 $5 $6" = '--disable hooks --disable apps --disable plugins' ]
 shift 6
 
@@ -43,31 +43,12 @@ case $operation in
     esac
     echo 'Logged in using ChatGPT' >&2
     exit 0 ;;
-  sandbox)
-    if [ "$1" = -P ]; then
-      [ "$1 $2 $3 $4" = '-P autoloop-acceptance --include-managed-config --' ]
-      shift 4
-      if [ "$2" = -ec ]; then printf 'ok\n'; exit 0; fi
-      exec "$@"
-    fi
-    [ "$1" = -- ]
-    shift
-    if [ "$2" = -ec ]; then
-      # The preflight canary fails after leaving probe files if isolation is broken.
-      leaf=$5
-      if [ "$MODE" = broken-sandbox ]; then
-        touch ".deploy/$leaf" ".git/$leaf" ".autoloop/$leaf"
-        printf 'ok\n' >"./$leaf/write"
-        exit 1
-      fi
-      printf 'ok\n' >"./$leaf/write"
-      exit 0
-    fi
-    exec "$@" ;;
   exec) ;;
   *) exit 2 ;;
 esac
 
+[ "$1" = --dangerously-bypass-approvals-and-sandbox ]
+shift
 [ "$1 $2 $3 $4 $5 $7" = '--strict-config --ephemeral --color never --output-last-message -' ]
 response=$6
 cat >"$CASE/prompt"
@@ -87,8 +68,6 @@ case $MODE in
   agent-timeout)
     setsid sh -c 'trap "" TERM; echo "$$" >"$CASE/tool.pid"; exec sleep 20' &
     wait ;;
-  acceptance-dep-edit)
-    printf '# modified by agent\nexit 0\n' >test-fixtures/helper.sh ;;
   exit) echo fixture-secret; exit 3 ;;
   quota) echo 'You have reached your usage limit: fixture-secret' >&2; exit 1 ;;
   no-json) exit 0 ;;
@@ -179,40 +158,22 @@ EOF
     mkdir "$state/rules"
     touch "$state/rules/default.rules"
   fi
-  if [ "$MODE" = acceptance-off ] || [ "$MODE" = acceptance-on ]; then
+  if [ "$MODE" = legacy-acceptance-file ]; then
     printf 'exit 1\n' >.autoloop/acceptance.sh
-    if [ "$MODE" = acceptance-on ]; then
-      printf 'export AUTOLOOP_CODEX_ACCEPTANCE=yes\n' >>.autoloop/config
-    fi
   fi
-  case $MODE in
-    acceptance-dep-*)
-      mkdir test-fixtures
-      printf 'exit 0\n' >test-fixtures/harness-target.sh
-      if [ "$MODE" = acceptance-dep-link ]; then
-        ln -s harness-target.sh test-fixtures/helper.sh
-      else
-        printf 'exit 0\n' >test-fixtures/helper.sh
-      fi
-      cat >>.autoloop/config <<'EOF'
-export AUTOLOOP_CODEX_ACCEPTANCE=yes
-export AUTOLOOP_CODEX_ACCEPTANCE_DEPS=test-fixtures/helper.sh
-EOF
-      cat >.autoloop/acceptance.sh <<'EOF'
-set -eu
-sh test-fixtures/helper.sh
-echo checked >>"$CASE/acceptance-calls"
-EOF
-      ;;
-  esac
   if [ "$MODE" = tracked-auth ]; then
     mkdir .codex
     cp "$state/auth.json" .codex/auth.json
   fi
   cat >.autoloop/verify.sh <<'EOF'
 set -eu
+[ ! -e "/proc/$$/fd/9" ]
+[ -z "${OPENAI_API_KEY:-}${CODEX_API_KEY:-}${CODEX_ACCESS_TOKEN:-}${OTHER_TOKEN:-}" ]
+CASE=$(dirname "$HOME")
+MODE=$(cat "$CASE/mode")
 echo "$(git branch --show-current)" >>"$CASE/verifies"
 echo fixture-secret >&2
+if [ "$MODE" = baseline-broken ]; then exit 1; fi
 if [ "$MODE" = verify-fails ] && [ -f app.txt ]; then exit 1; fi
 if [ "$MODE" = post-merge-fail ] && [ -f app.txt ] &&
   [ "$(git branch --show-current)" = main ]; then exit 1; fi
@@ -220,9 +181,6 @@ if [ "$MODE" = loop-verify-fails ] &&
   [ "$(wc -l <"$CASE/verifies")" -eq 4 ]; then exit 1; fi
 if [ "$MODE" = edit-during-verify ] && [ -f app.txt ]; then
   printf '# changed\n' >>.autoloop/verify.sh
-fi
-if [ "$MODE" = acceptance-dep-verify ] && [ -f app.txt ]; then
-  printf 'exit 1\n' >test-fixtures/helper.sh
 fi
 if [ "$MODE" = request-during-verify ] && [ "$(wc -l <"$CASE/verifies")" -eq 4 ]; then
   printf 'external-owner\n' >.deploy/request
@@ -255,7 +213,7 @@ check_stop() {
   fi
 }
 
-for mode in ready state acceptance-off acceptance-dep-valid; do
+for mode in ready state legacy-acceptance-file; do
   setup "$mode"
   (
     until [ -f .deploy/request ]; do sleep 0.05; done
@@ -305,15 +263,14 @@ for mode in auth api-auth; do
   jq -e '.status == "needs-human" and .summary == "ChatGPT login required"' .deploy/cycle.json >/dev/null
 done
 
-for mode in broken-sandbox active-rules active-mcp; do
+for mode in active-rules active-mcp; do
   setup "$mode"
   run
-  check_stop 'Codex sandbox preflight failed'
+  check_stop 'Codex preflight failed'
   [ ! -e "$CASE/calls" ] && [ "$(git rev-parse HEAD)" = "$original" ]
-  [ -z "$(find . -name '.autoloop-probe.*' -print -quit)" ]
 done
 
-setup acceptance-on
+setup baseline-broken
 run
 check_stop 'verification failed before the first cycle'
 [ ! -e "$CASE/calls" ]
@@ -520,17 +477,3 @@ wait "$host" 2>/dev/null || true
 [ "$code" -eq 1 ] && [ "$(wc -l <"$CASE/calls")" -eq 1 ]
 grep -q 'invalid deploy result' "$CASE/log"
 echo 'ok - matching SHA in a stale result cannot advance the loop'
-
-for mode in acceptance-dep-edit acceptance-dep-verify; do
-  setup "$mode"
-  run
-  check_stop 'could not compare watched files'
-  [ "$(git rev-parse HEAD)" = "$original" ] && [ ! -e "$CASE/scans" ]
-  # Only the startup acceptance test may run, before the dependency is changed.
-  [ "$(wc -l <"$CASE/acceptance-calls")" -eq 1 ]
-done
-
-setup acceptance-dep-link
-run
-check_stop 'could not record watched files'
-[ ! -e "$CASE/verifies" ] && [ ! -e "$CASE/calls" ]

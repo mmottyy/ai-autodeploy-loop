@@ -1,10 +1,16 @@
-# Development image for the rootless Podman setup in docs/codex.md.
-FROM ghcr.io/gitleaks/gitleaks:v8.30.1 AS gitleaks
-FROM docker.io/library/node:24-bookworm-slim
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates git jq bubblewrap \
+# Development image for the Docker trial in docs/codex.md.
+ARG NODE_IMAGE=docker.io/library/node:24-bookworm-slim
+ARG GITLEAKS_IMAGE=ghcr.io/gitleaks/gitleaks:v8.30.1
+FROM ${GITLEAKS_IMAGE} AS gitleaks
+FROM ${NODE_IMAGE}
+RUN npm view @openai/codex@0.177.4 version dist.integrity --json \
+      --registry=https://registry.npmjs.org/ > /usr/local/share/codex-npm.json \
+    && node -e 'const p = require("/usr/local/share/codex-npm.json"); if (p.version !== "0.177.4" || !p["dist.integrity"]) process.exit(1)' \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates git jq python3 util-linux \
     && rm -rf /var/lib/apt/lists/* \
-    && npm install --global @openai/codex@0.177.4 \
+    && npm install --global --registry=https://registry.npmjs.org/ @openai/codex@0.177.4 \
     && codex --version
 COPY --from=gitleaks /usr/bin/gitleaks /usr/local/bin/gitleaks
 WORKDIR /workspace
+USER node

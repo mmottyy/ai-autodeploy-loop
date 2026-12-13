@@ -122,7 +122,7 @@ only after its own verification passes.
 | `container/autoloop.sh` | the loop in the dev container |
 | `container/config.example` `verify.sh.example` | examples of `.autoloop/config` and `.autoloop/verify.sh` |
 | `examples/claude-code/autocycle.md` | a self-contained `/autocycle` skill for Claude Code |
-| `container/config.codex.example`, `container/codex-cycle.sh`, `examples/codex/` | Codex loop config, cycle runner, instructions, sandbox profile and development image |
+| `container/config.codex.example`, `container/codex-cycle.sh`, `examples/codex/` | Codex loop config, cycle runner, instructions, CLI settings and Docker development image |
 | `examples/qa/qa-screenshot.js` | a fixed screenshot command for unattended QA |
 | `examples/docker/` | `Dockerfile` with a test stage, allowlist `.dockerignore`, `test-dockerignore.sh`, `compose.yaml`, an example `deploy.sh` |
 | `tests/`, `scripts/test.sh` | tests with stubs (no docker, no network, no real agent) |

@@ -166,7 +166,7 @@ load_config() {
     esac
     [ -f "$CODEX_HOME/config.toml" ] || stop "Codex config.toml is missing" 2
     [ -z "$(git ls-files -- ':(glob)**/.codex/auth.json')" ] || stop "Codex credentials are tracked by Git" 2
-    # Only the CLI's private temp dir is writable via :tmpdir, even if the caller set TMPDIR broadly.
+    # Give each run its own temporary directory.
     TMPDIR=$(mktemp -d /tmp/autoloop-codex.XXXXXX)
     trap 'rm -rf -- "$TMPDIR"' EXIT
     trap 'exit 130' HUP INT TERM
@@ -208,7 +208,7 @@ main() {
   fi
   BASE=$(guard_hash) || stop "could not record watched files"
   if [ "$GUARD_CODEX" = yes ]; then
-    codex_preflight || stop "Codex sandbox preflight failed"
+    codex_preflight || stop "Codex preflight failed"
   fi
   log "started (MAX_CYCLES=$MAX_CYCLES). Recorded the hashes of the watched files"
   [ "$(git branch --show-current)" = "$BRANCH" ] || stop "not on $BRANCH"

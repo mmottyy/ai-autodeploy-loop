@@ -11,7 +11,3 @@ AUTOLOOP_GUARD_FILES=".claude CLAUDE.md CLAUDE.local.md AGENTS.md .mcp.json .aut
 
 # Wrap each Codex invocation in a positive timeout, in seconds.
 # export AUTOLOOP_CODEX_TIMEOUT=900
-
-# Optional. Put human-owned tests and dependencies under the read-only .autoloop directory.
-# export AUTOLOOP_CODEX_ACCEPTANCE=yes  # also run .autoloop/acceptance.sh
-# export AUTOLOOP_CODEX_ACCEPTANCE_DEPS='test-fixtures/expected.json'
