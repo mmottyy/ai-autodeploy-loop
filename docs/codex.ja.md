@@ -1,141 +1,169 @@
-# OpenAI Codex CLI でループを動かす
+# Docker 上で OpenAI Codex CLI を動かす
 
 [English](codex.md)
 
-Codex はサイクルごとに新しい `codex exec` セッションでバックログを1件実装し、テストする。Git の更新は開発コンテナのサイクルスクリプトが担当する。コミット前にステージ内容を gitleaks で検査し、`BACKLOG.md` を更新して対象アプリのブランチ（既定は `main`）に fast-forward する。再検証して `.deploy/cycle.json` を生成し、共通ループが結果をさらに検証してからデプロイを要求する。デプロイ可否の判定、push、実際のデプロイには[既存のホスト側セットアップ](install-host.md)を使う。
+Codex はサイクルごとに新しい `codex exec` セッションで1項目を実装・テストする。開発コンテナの制御シェルが項目の選択、ステージ内容の検査、コミット、対象ブランチへの fast-forward、再検証を担当する。共通ループは検証済みの SHA をデプロイ要求として発行する。最終判定、push、デプロイには[既存のホスト側セットアップ](install-host.md)を使う。
 
-## Oracle Linux 8/9・OCI Ampere ARM64
+## Phase 1 · OCI Ampere 上で隔離した試験環境を構築する
 
-一般ユーザーで作業し、カーネルとコンテナランタイムは更新しておく。VM 上の `uname -m` が `aarch64` であることを確認する。ホスト側のデプロイ設定を行う前に Git 2.39 以上を用意する。rootless コンテナで CPU やメモリを制限するには、cgroups v2 と適切な systemd の委譲が必要になる。インストール後に `podman info` で確認する。[Oracle Linux の Podman 導入手順](https://docs.oracle.com/en/learn/ol-podman-intro/index.html)、[Podman run のオプション](https://docs.podman.io/en/latest/markdown/podman-run.1.html)。
+Oracle Linux 8/9・OCI Ampere の 試験ホスト で既存の Docker Engine と Docker Compose v2 を確認する。新規 VM への導入は Docker の公式手順を参照する。例では開発コンテナを CPU 1 コア相当、メモリ 2 GiB、プロセス数 256 に制限する。ホストでのビルドやデプロイに必要な余力を確保し、本番の Compose プロジェクトとは分ける。[Oracle Linux 向け Docker の導入](https://docs.docker.com/engine/install/oraclelinux/) · [Compose のサービス設定](https://docs.docker.com/reference/compose-file/services/)
 
 ```sh
-# Oracle Linux 8
-sudo dnf module install -y container-tools:ol8
-# Oracle Linux 9
-sudo dnf install -y container-tools
-# 共通
-sudo dnf install -y git tmux
-podman info
-git --version
+uname -m                      # aarch64
+docker version
+docker compose version
+git --version                 # 2.39+ for the host deployment script
 ```
 
-レビュー済みの ai-autodeploy-loop のチェックアウトで、開発イメージをビルドする。例では npm で Codex CLI 0.177.4 を入れ、gitleaks v8.30.1、Git、jq、bubblewrap を同梱する。アプリ固有のツールや依存関係は Containerfile に追加し、ビルド時にインストールする。サンドボックス内で必要なツールはシステムのパスに置くか、該当パスへの読み取りを許可する。再現性が必要ならイメージと依存バージョンを固定する。[Codex CLI のインストール](https://github.com/openai/codex#quickstart)、[Codex CLI 0.177.4 のリリース](https://github.com/openai/codex/releases/tag/rust-v0.177.4)。
+レビュー済みの ai-autodeploy-loop のチェックアウトと、対象アプリのローカルソースを指定し、使い捨ての単独クローンを作る。本番の監視対象から外し、認証情報も分ける。
 
 ```sh
-LOOP_SOURCE=$PWD
-build_context=$(mktemp -d)
-podman build -f "$LOOP_SOURCE/examples/codex/Containerfile" -t myapp-codex-dev "$build_context"
-rmdir "$build_context"
-```
-
-### 対象アプリと開発コンテナの準備
-
-初回は、autodeploy の path・timer が監視していない専用ディレクトリに、**対象アプリ**の試験用クローンを作る。`$HOME/myapp-reviewed` は信頼できるローカルソースに置き換える。コンテナ内でもコミットできるように試験用クローンのローカル Git 設定で作成者を指定する。コンテナと認証用ボリュームはプロジェクトごとに用意する。
-
-```sh
-APP_WORKSPACE="$HOME/myapp-codex-trial"
+LOOP_SOURCE="$HOME/ai-autodeploy-loop"
+export APP_WORKSPACE="$HOME/myapp-codex-trial"
+export CODEX_STATE="$HOME/.local/share/myapp-codex-trial"
+export DEV_UID="$(id -u)" DEV_GID="$(id -g)"
+TRIAL_DIR="$(mktemp -d "$HOME/codex-compose.XXXXXX")"
 git clone --no-local --branch main "$HOME/myapp-reviewed" "$APP_WORKSPACE"
 cd "$APP_WORKSPACE"
 git remote remove origin
-git config --local user.name 'Autoloop'
-git config --local user.email 'autoloop@example.invalid'
+git config --local user.name Autoloop
+git config --local user.email autoloop@example.invalid
 mkdir -p .autoloop
 cp "$LOOP_SOURCE/container/autoloop.sh" .autoloop/
 cp "$LOOP_SOURCE/container/codex-cycle.sh" .autoloop/
+cp "$LOOP_SOURCE/container/codex-supervise.py" .autoloop/
 cp "$LOOP_SOURCE/container/config.codex.example" .autoloop/config
 cp "$LOOP_SOURCE/container/verify.sh.example" .autoloop/verify.sh
 cp "$LOOP_SOURCE/examples/codex/autocycle.md" .autoloop/
-# AGENTS.md が存在しない場合
 cp -n "$LOOP_SOURCE/examples/codex/AGENTS.md" AGENTS.md
+printf '\n/.deploy/\n' >> .gitignore
+install -d -m 700 "$CODEX_STATE" "$CODEX_STATE/.codex"
+install -m 600 "$LOOP_SOURCE/examples/codex/config.toml.example" "$CODEX_STATE/.codex/config.toml"
 ```
 
-`AGENTS.md` に対象アプリのレビュー済み `ALLOW`、`DENY`、`URL_CHECK_PATHS` を反映する。`.autoloop/verify.sh` にビルドとテストを加え、履歴の秘密検査を残す。`BACKLOG.md` には `## Next` 見出しと、`- [ ] 設定画面の回帰テストを追加する` のような未完了項目を用意する。`.gitignore` に `/.deploy/` を加え、Git の追跡対象から外す。必要に応じて `.autoloop/config` のループ名と対象ブランチを設定し、試験用クローンで設定をコミットする。TOML はコンテナの標準入力から専用ボリュームに配置する。
+対象アプリの `AGENTS.md`、バックログ、検証コマンドをレビューする。`.autoloop/verify.sh` にビルド・テストと Git 履歴の秘密検査を設定する。`BACKLOG.md` の `## Next` に無害な試験項目を追加し、セットアップを試験用クローンにコミットする。アプリ固有の依存はイメージに組み込み、サンドボックスから読み取れるようにする。
 
-```sh
-podman volume create myapp-codex-state
-podman run -dit --name myapp-codex --userns=keep-id \
-  --cap-drop=ALL --security-opt=no-new-privileges \
-  --cpus=2 --memory=2g --pids-limit=256 \
-  -e HOME=/home/codex -e CODEX_HOME=/home/codex/.codex \
-  -v "$APP_WORKSPACE:/workspace:Z" \
-  -v myapp-codex-state:/home/codex:Z,U \
-  myapp-codex-dev sleep infinity
-podman exec -i myapp-codex sh -ec '
-  umask 077
-  mkdir -p "$CODEX_HOME"
-  cat >"$CODEX_HOME/config.toml"
-' <"$LOOP_SOURCE/examples/codex/config.toml.example"
-podman exec myapp-codex codex --version
+`$TRIAL_DIR` に `Dockerfile` と `compose.yaml` を作る。ワークスペースと認証用ディレクトリはコンテナ内 UID が書き込める必要がある。例はホストと同じ UID/GID を指定する。rootless Docker やユーザー名前空間の再マッピングを使う場合は、バインドマウント前に実際の UID/GID の対応を確認する。SELinux は有効のままにする。
+
+```dockerfile
+FROM ghcr.io/gitleaks/gitleaks:v8.30.1 AS gitleaks
+FROM docker.io/library/node:24-bookworm-slim
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates git jq bubblewrap python3 util-linux \
+    && rm -rf /var/lib/apt/lists/* \
+    && npm install --global @openai/codex@0.177.4
+COPY --from=gitleaks /usr/bin/gitleaks /usr/local/bin/gitleaks
+WORKDIR /workspace
 ```
 
-この例では CPU 2 コア相当、メモリ 2 GiB、プロセス数 256 に制限する。`podman stats --no-stream` で上限の適用状況を、`podman system df` でディスク使用量を確認する。SELinux のマウントラベルを維持し、Git の所有者を確認する。rootless のリソース制限やサンドボックスの起動に失敗した場合は、ホストやランタイムの互換性を解消してからループを有効にする。コンテナは引き続き非特権で動かし、他のセキュリティ制御も維持する。
-
-### 隔離を確認し、ChatGPT にログインする
-
-ログイン前に試験用クローンで以下を実行する。ワークスペースに書き込めること、Git メタデータに書き込めず、デプロイ用ディレクトリと Codex の設定を読み取れないことを確認する。この確認は実 CLI のサンドボックスを使い、AI モデルを呼び出さない。
+```yaml
+services:
+  codex-dev:
+    build: .
+    user: "${DEV_UID}:${DEV_GID}"
+    init: true
+    command: ["sleep", "infinity"]
+    working_dir: /workspace
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    cpus: 1.0
+    mem_limit: 2g
+    pids_limit: 256
+    environment:
+      HOME: /home/codex
+      CODEX_HOME: /home/codex/.codex
+    volumes:
+      - "${APP_WORKSPACE}:/workspace:Z"
+      - "${CODEX_STATE}:/home/codex:Z"
+```
 
 ```sh
-podman exec myapp-codex sh -ec '
+cd "$TRIAL_DIR"
+docker compose build codex-dev
+docker compose up -d codex-dev
+docker compose exec -T codex-dev codex --version
+docker compose exec -T codex-dev sh -ec '
   mkdir -p .deploy
   TMPDIR=$(mktemp -d)
   export TMPDIR
-  trap '\''rm -rf -- "$TMPDIR"; rm -f .autoloop-sandbox-probe'\'' EXIT
-  codex sandbox -P autoloop -- sh -ec '\''
-    test -r .autoloop/autocycle.md
-    test ! -w .git
-    test ! -r .deploy
-    test ! -r "$CODEX_HOME/config.toml"
-    touch .autoloop-sandbox-probe
-  '\''
+  trap '\''rm -rf -- "$TMPDIR"'\'' EXIT
+  sh .autoloop/codex-cycle.sh --preflight
 '
+docker compose exec codex-dev sh -c 'umask 077; codex login --device-auth'
+docker compose exec -T codex-dev codex login status
 ```
 
-ChatGPT のセキュリティ設定でデバイスコード認証を有効にする。管理対象ワークスペースの場合は管理者に依頼する。対話端末でログインを開始し、表示された URL を信頼できるブラウザーで開いてワンタイムコードを入力する。ログイン操作はログを収集していない端末で行う。ファイル認証情報は `$CODEX_HOME/auth.json` に保存される。`CODEX_HOME` 未指定時の既定は `$HOME/.codex`。ループは ChatGPT 認証を使い、API キーやアクセストークンによる環境変数の上書きを解除する。[ヘッドレス環境の ChatGPT 認証](https://learn.chatgpt.com/docs/auth#login-on-headless-devices)、[Codex の環境変数](https://learn.chatgpt.com/docs/config-file/environment-variables)。
+**合格**は、想定した非 root ユーザーで動き、事前検査が終了コード 0 で、ログイン状態が ChatGPT と表示されること。デバイスコード認証は ChatGPT のアカウントまたはワークスペースで許可し、ワンタイムコードは記録されない対話端末で入力する。**停止**は、Docker やカーネルの制約でサンドボックスが起動しない場合、または権限確認が失敗した場合。**復旧**は、所有権、マウントラベル、ランタイムの互換性を調べ、セキュリティ制御を保った状態で事前検査をやり直す。ChatGPT と通信する必要があるのは CLI 本体だけ。Docker ソケット、ホストのホーム、SSH エージェントと秘密鍵、GitHub・クラウドの認証情報、本番ファイルはコンテナ外に置く。[Docker の seccomp](https://docs.docker.com/engine/security/seccomp/) · [ヘッドレス環境での ChatGPT 認証](https://learn.chatgpt.com/docs/auth#login-on-headless-devices)
+
+## Phase 2 · ホストの監視を付けずに1サイクル
 
 ```sh
-podman exec -it myapp-codex sh -c 'umask 077; codex login --device-auth'
-podman exec myapp-codex codex login status
+docker compose exec -T -e MAX_CYCLES=1 -e RESULT_TIMEOUT=10 -e POLL=1 \
+  codex-dev sh .autoloop/autoloop.sh
+jq '{status,sha,summary}' "$APP_WORKSPACE/.deploy/cycle.json"
+git -C "$APP_WORKSPACE" log -2 --oneline
+cat "$APP_WORKSPACE/.deploy/request"
 ```
 
-## 1回だけ試し、無人運転に移行する
+**合格**は、選ばれた項目だけが完了し、実装・バックログの両コミットがステージ検査を通り、対象ブランチが fast-forward され、`cycle.json`、`request`、HEAD が同じ SHA を示すこと。ホスト監視がないため、結果待ちタイムアウトによる終了コード 1 は想定内。**停止**は、改変、不正なレポート、検証失敗、SHA 不一致。**復旧**は、feature ブランチ、差分、レポートを確認する。fast-forward 後に失敗した場合は、対象ブランチの変更をレビューまたは取り消してから再開する。未解決の要求は調査のために残る。
 
-試験用クローンのホスト監視は無効のまま、1サイクルだけ実行する。
+## Phase 3 · 5回・10回の連続運転と再起動
+
+以下は試験用クローンだけで、別の端末から動かすホスト応答スタブ。ローカル `main` と要求が一致する場合だけ応答し、push やデプロイは行わない。
 
 ```sh
-podman exec -e MAX_CYCLES=1 -e RESULT_TIMEOUT=10 -e POLL=1 \
-  myapp-codex sh .autoloop/autoloop.sh
+cd "$APP_WORKSPACE"
+while sleep 1; do
+  [ -f .deploy/request ] && [ ! -L .deploy/request ] || continue
+  sha=$(cat .deploy/request) || continue
+  [ "$sha" = "$(git rev-parse --verify main)" ] || break
+  [ ! -e ".deploy/result-$sha" ] || continue
+  result_tmp=$(mktemp .deploy/.trial-result.XXXXXX) || break
+  printf '{"status":"ok","sha":"%s"}\n' "$sha" >"$result_tmp"
+  mv -T -- "$result_tmp" ".deploy/result-$sha"
+done
 ```
 
-実装が成功すると `ready`、対象ブランチ先頭の SHA、デプロイ要求が生成される。監視がない試験環境では結果待ちがタイムアウトし、終了コードは 1 になる。ローカルのコミット、バックログ、`.deploy/cycle.json` を確認する。`no-work` は要求を生成せず終了コード 0 で停止する。他のステータスでもループは停止する。認証失敗なら対話的に再ログインし、実行エラーならログイン状態、ChatGPT の利用上限、通信、サンドボックスを確認する。中断や失敗によって未コミットの編集が feature ブランチに残ることがある。変更をレビューし、対象ブランチをクリーンにしてから再開する。
-
-試験結果を確認し、運用対象アプリ用のホストを[ホスト側セットアップ](install-host.md)に沿って構成した後は、ホストの tmux セッションでループを起動する。
+5回用と10回用には別の試験用クローンを使うか、前回の結果を確認して要求を手動で退避する。試験項目を必要な件数だけ用意する。
 
 ```sh
-tmux new -s myapp-codex
+docker compose exec -T -e MAX_CYCLES=5 codex-dev sh .autoloop/autoloop.sh
+# In the separate 10-item trial
+docker compose exec -T -e MAX_CYCLES=10 codex-dev sh .autoloop/autoloop.sh
 ```
 
-セッション内で以下を実行する。`Ctrl-b d` で離脱し、`tmux attach -t myapp-codex` で戻れる。
+**合格**は、項目ごとに別の SHA と対応する応答が1つずつあり、同じワークスペースの二重起動が排他ロックで停止し、未応答の要求が残る状態では再起動後に Codex が始動しないこと。中断試験では、Codex 実行中の試験サービスだけを停止するか、結果待ちの間に応答スタブを停止する。サービスを再起動し、単一サイクルのコマンドで確認する。**停止**は、要求の上書き、再起動後の旧応答の採用、起動タイムアウト後の実行プロセス残留。**復旧**は、要求 SHA と応答を照合し、未解決や失敗時はファイルを残して調査する。結果を確定できたら明示的に退避し、ブランチと作業ツリーを確認して再開する。
+
+## Phase 4 · 承認後の24時間運転と隔離デプロイ試験
+
+明示的な承認を得てから、専用の試験プロジェクトと利用枠を確保したアカウントで行う。十分な無害な項目を用意し、応答スタブまたは専用の試験ホストを用意する。tmux で非公開のログを記録する。実行時間の制限は別の Compose コンテナ内で適用する。
+
+```sh
+tmux new -s codex-soak
+```
 
 ```sh
 umask 077
-mkdir -p "$HOME/.local/state/myapp-codex"
-podman exec myapp-codex sh .autoloop/autoloop.sh \
-  >>"$HOME/.local/state/myapp-codex/loop.log" 2>&1
+docker compose run --rm --no-deps -T -e MAX_CYCLES=1000 codex-dev \
+  timeout --kill-after=20s 24h sh .autoloop/autoloop.sh >>"$TRIAL_DIR/soak.log" 2>&1
 ```
 
-ループの進行は `tail -f "$HOME/.local/state/myapp-codex/loop.log"`、デプロイはホストで `journalctl --user-unit autodeploy@myapp.service -f` を使って確認する。Codex の例はモデル、認証、検証の生出力を破棄する。固定の停止理由は対象アプリで `jq -r '.summary' .deploy/cycle.json` を使い、非公開の端末で確認する。検証に失敗した詳細が必要なら、同じ権限プロファイルで対話的に再現する。Codex の内部状態とレポート内のバックログには機密情報が含まれ得る。ループログは運用上の保存期間に従ってローテーションする。
+```sh
+docker stats --no-stream
+docker system df
+df -h "$APP_WORKSPACE" "$CODEX_STATE"
+tail -f "$TRIAL_DIR/soak.log"
+```
 
-### 停止、ロールバック、エージェント切り替え
+**合格**は、合意した時間まで CPU・メモリ・ディスクの使用量が予算内で推移すること、または、意図的に試した利用枠・タイムアウト境界で安全に停止すること。予定時間に達しなかった場合は途中終了として記録する。デプロイは別の隔離環境で、試験用 bare リポジトリ、ローカルファイルのリモート、使い捨てのデプロイ先、レビュー済みのホストスクリプトを使って試す。最初は `autodeploy.sh codex-trial --dry-run` を実行する。対象が試験環境だけであることを確認してから、応答スタブを外して通常の `autodeploy.sh codex-trial` の要求処理を検証する。**停止**は、検証エラー、OOM、ディスク不足、利用枠切れ、復旧失敗。**復旧**は、ログと要求状態を確認し、容量・利用枠・サービスの状態を正常にしてから、確認済みの試験状態でやり直す。このリポジトリに DB マイグレーション処理はない。
 
-- 先にホストで `systemctl --user disable --now autodeploy@myapp.path autodeploy@myapp.timer` を実行する。デプロイが進行中かどうかは `systemctl --user status autodeploy@myapp.service` で確認する。監視の停止後も起動済みのサービスは継続し、必要に応じて自身のロールバック処理を実行する。
-- 開発コンテナは `podman stop myapp-codex` で停止する。再開する前に、ホスト監視が無効な状態で未処理のリクエストを確認する。
-- 即時ロールバックは、本番クローンから直前の正常なイメージをアプリ固有のコマンドで起動する。既存の Docker Compose 例では、`<previous-sha>` を実際の SHA に置き換えて `APP_TAG=<previous-sha> docker compose up -d --no-build` を実行する。恒久対応では `git revert` で取り消しコミットを作ってレビューし、ホストの手順でデプロイする。fast-forward 後の検証に失敗した場合は、対象ブランチをローカルで確認し、不具合のある変更を取り消してから再開する。
-- Claude Code に切り替える場合は、先に停止し、Claude Code 入りの開発イメージと別の状態ボリュームを使う。[スキル](../examples/claude-code/autocycle.md)を配置し、`.autoloop/config` をレビューした [Claude Code 用の例](../container/config.example)に切り替える。Codex に戻す場合は Codex 用の設定を使う。対象アプリに切り替え設定をコミットし、1サイクルから確認する。
+## 設定、保護機構、停止手順
 
-## セキュリティ上の制約と検証範囲
+- `AUTOLOOP_CODEX_TIMEOUT` は正の整数秒で、既定は900秒。GNU `timeout` が TERM を送り、5秒経っても終了しない場合は KILL を送る。Linux の子プロセス回収機構が、別のプロセスグループやセッションに移った子孫も制御シェルの続行前に回収する。Python 3、GNU `timeout`、読み取り可能な Linux procfs が必要。`flock` は検証、Codex 実行、Git 更新、デプロイ結果待ちの全体で `.deploy/.codex-loop.lock` を保持する。ロックファイルの inode は維持する。`MAX_CYCLES`、`RESULT_TIMEOUT`、`POLL` でループを制御する。自動リトライや API キーへの切り替えは行わない。障害時は結果、認証状況、利用枠を確認する。[Linux の子プロセス回収機構](https://man7.org/linux/man-pages/man2/PR_SET_CHILD_SUBREAPER.2const.html)
+- 既存の要求がある場合、再起動したループは事前検証より前に停止する。実行中は自身の要求より新しく、SHA が一致する結果だけを採用する。同じループが次のサイクルに進む場合だけ、成功を確認済みの要求を退避する。エージェント・認証・検証の生出力はループログへ流さない。理由は非公開の端末で `jq -r '.summary' .deploy/cycle.json` で確認し、デプロイの詳細はホストの journal を確認する。運用ログはローテーションする。
+- 受け入れテストが無効でも、保護された検証コマンドの失敗、改変検知、Git 状態の不一致、gitleaks の検出でローカルの fast-forward を止める。fast-forward 後や共通ループの検証に失敗するとデプロイ要求を発行しない。独立した受け入れ判定が必要な場合は `AUTOLOOP_CODEX_ACCEPTANCE=yes` を設定し、`.autoloop/acceptance.sh` と信頼するヘルパー・期待値を `.autoloop/` で追跡する。それ以外に依存する場合は、リポジトリ内の正規パスを `AUTOLOOP_CODEX_ACCEPTANCE_DEPS` に空白区切りで列挙する。コミット内容と一致しないファイル、未追跡ファイル、リンクを拒否する。アプリはテスト対象として使い、判定と実行制御は信頼する側に置く。任意のシェルスクリプトの未申告依存は自動検出できない。受け入れテストはオフラインで、ワークスペースを読み取り専用にして実行する。一時データは `TMPDIR` に書く。
+- `CODEX_HOME` はプロジェクトごとに専用の非公開ディレクトリをワークスペース外に用意する。認証とログも非公開で扱う。ループはプロファイルを指定し、プロジェクト設定を未信頼として扱い、モデルを呼ぶ前に隔離を確認する。独自の検証スクリプトやポリシーも監視対象に入れる。チェック間に元に戻された変更は見逃す可能性があるため、ホストの許可リスト、履歴スキャン、本番ビルド時のオフラインテストも維持する。[Codex の権限](https://learn.chatgpt.com/docs/permissions)
+- 無人運転では tmux 内で起動し、非公開ログに追記する。`Ctrl-b d` で離脱できる。`docker compose stop codex-dev` は隔離した試験サービスを停止する。運用環境で未処理のデプロイ要求を扱うときは、先にホスト監視とタイマーを停止し、起動済みのデプロイを確認する。即時復旧はアプリの既知の正常イメージを使い、恒久対応はレビュー済みの revert を使う。デプロイ例は旧イメージへの復旧を試みるため、復旧失敗は別途調査する。
+- Claude Code に切り替える場合はループを停止し、要求を確認して、Claude 用イメージと別の状態ディレクトリ、[Claude のスキル](../examples/claude-code/autocycle.md)と[設定](../container/config.example)を使う。どちらも `AUTOLOOP_CYCLE_CMD` で切り替える。Codex に戻す場合は現行のスクリプト・設定をまとめて入れ替え、事前検査と単一サイクルから始める。
 
-- 開発コンテナへのマウントは対象アプリのワークスペースと Codex 専用ボリュームに限定する。Docker や Podman のソケット、GitHub の認証情報、SSH 秘密鍵とエージェント、クラウドの認証情報、ホストのホーム、本番クローンは渡さない。ホストネットワークを共有せず、開発コンテナの送信先を制限する。サイクル中に ChatGPT と通信するのは CLI 本体だけでよい。
-- 権限プロファイルは `.git`、`.autoloop`、ルートの指示、バックログへの書き込みと、`.deploy` へのアクセスを禁止する。エージェントのコマンドとアプリの検証に同じプロファイルを使い、ネットワークを無効にする。プロジェクトの Codex 設定は未信頼のままにし、MCP サーバー、フック、コマンド許可ルール、外部連携が入っていない専用の Codex ホームを使う。[Codex の権限](https://learn.chatgpt.com/docs/permissions)、[Codex の指示ファイル](https://learn.chatgpt.com/docs/agent-configuration/agents-md)。
-- 改変監視の対象は、ネストした `AGENTS.md` と `AGENTS.override.md`、リポジトリ内の `.codex` と `.agents`、実際の `CODEX_HOME` の設定・指示・ルール・スキル、`$HOME/.agents`、`/etc/codex`、ローカルの Git 設定とフック。追加の指示やポリシーファイルは監視対象に加える。Codex 専用ディレクトリの認証・セッション・履歴・ログ・SQLite 状態は、正常動作でも更新されるためハッシュ監視から除外する。
-- ホストの許可リスト、履歴スキャン、ネットワークを切った本番ビルドのテストを維持する。監視チェック間で元に戻された変更は検知できない場合があり、侵害されたコンテナは要求を偽造し得る。許可パスにも有害なコードは書け、秘密検査には検知漏れがあり得る。ChatGPT に渡るコードとコマンド出力は、所属ワークスペースに開示されるデータとして扱う。
-- `make test` は Codex スタブ、テスト用 Git リポジトリとホストスタブを使う。API アクセスは不要。`make lint` は ShellCheck を使う。上の隔離確認は実 CLI をオフラインで動かす。1サイクルの試験運転は実エージェントを使用し、ChatGPT プランの利用枠を消費するため、導入先 VM で別途実施する。
+`make test` はスタブと一時 Git リポジトリを使用する。`make lint` は ShellCheck を使用する。`sh tests/test-codex-offline.sh` は実 Codex CLI と gitleaks を合成データで検査し、モデルは呼び出さない。npm 版の実行ファイルがシステムパス外にある場合は、`CODEX_TEST_RUNTIME_DIR` に Codex のランタイムディレクトリだけを指定する。認証済み実エージェント、試験ホスト の Docker 統合、長時間運転は導入先で別途検証する。

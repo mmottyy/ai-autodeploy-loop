@@ -1,141 +1,169 @@
-# Run the loop with OpenAI Codex CLI
+# Run the loop with OpenAI Codex CLI on Docker
 
 [日本語](codex.ja.md)
 
-Codex implements and tests one backlog item in a fresh `codex exec` session. The development container's cycle script handles Git writes. It scans each staged commit with gitleaks, checks off the item in `BACKLOG.md`, fast-forwards the target app's branch (`main` by default), verifies it and publishes `.deploy/cycle.json`. The shared loop verifies the result again before requesting deployment. The host's checks, push and deployment use the existing [host setup](install-host.md).
+Codex edits and tests one item in a fresh `codex exec` session. The development container's shell selects the item, stages and scans changes, commits them, fast-forwards the target branch, and verifies it again. The shared loop verifies the reported SHA before creating a deploy request. The host performs the final checks, push and deployment through the [existing host setup](install-host.md).
 
-## Oracle Linux 8/9 on OCI Ampere ARM64
+## Phase 1 · Build and check the isolated trial container
 
-Use a non-root account and a current kernel and container runtime. Run `uname -m` on the VM and expect `aarch64`. Check that the host Git is at least 2.39 before configuring host-side deployment. Rootless memory and CPU limits require cgroups v2 and suitable systemd delegation. Check `podman info` after installation. [Oracle Linux Podman setup](https://docs.oracle.com/en/learn/ol-podman-intro/index.html), [Podman run options](https://docs.podman.io/en/latest/markdown/podman-run.1.html).
+Use Oracle Linux 8/9 on OCI Ampere with Docker Engine and Docker Compose v2. On the trial host, check the runtime already installed. For a new VM, follow the official installation guide. The example assigns one CPU, 2 GiB of memory and 256 processes to the development service. Allow room for the host build and deployment. Keep the production service in its own Compose project. [Docker on Oracle Linux](https://docs.docker.com/engine/install/oraclelinux/) · [Compose service settings](https://docs.docker.com/reference/compose-file/services/)
 
 ```sh
-# Oracle Linux 8
-sudo dnf module install -y container-tools:ol8
-# Oracle Linux 9
-sudo dnf install -y container-tools
-# Both releases
-sudo dnf install -y git tmux
-podman info
-git --version
+uname -m                      # aarch64
+docker version
+docker compose version
+git --version                 # 2.39+ for the host deployment script
 ```
 
-From a reviewed checkout of ai-autodeploy-loop, build the development image. The example installs Codex CLI 0.177.4 via npm, gitleaks v8.30.1, Git, jq and bubblewrap. For additional app tools or dependencies, extend the Containerfile and install them at image build time. Place tools needed by the sandbox in system paths or configure specific read access. Use pinned images and dependencies for repeatable builds. [Codex installation](https://github.com/openai/codex#quickstart), [Codex CLI 0.177.4 release](https://github.com/openai/codex/releases/tag/rust-v0.177.4).
+Set up a disposable standalone clone of the target app. Substitute your reviewed ai-autodeploy-loop checkout and app source. Keep production watchers and credentials outside the trial.
 
 ```sh
-LOOP_SOURCE=$PWD
-build_context=$(mktemp -d)
-podman build -f "$LOOP_SOURCE/examples/codex/Containerfile" -t myapp-codex-dev "$build_context"
-rmdir "$build_context"
-```
-
-### Prepare the target app and container
-
-For the first run, use a disposable standalone clone of the **target application** with its own directory and no autodeploy path or timer watching it. Replace `$HOME/myapp-reviewed` with a trusted local source. Set the Git author identity in the disposable clone so it is also available inside the container. Use a separate container and state volume per project.
-
-```sh
-APP_WORKSPACE="$HOME/myapp-codex-trial"
+LOOP_SOURCE="$HOME/ai-autodeploy-loop"
+export APP_WORKSPACE="$HOME/myapp-codex-trial"
+export CODEX_STATE="$HOME/.local/share/myapp-codex-trial"
+export DEV_UID="$(id -u)" DEV_GID="$(id -g)"
+TRIAL_DIR="$(mktemp -d "$HOME/codex-compose.XXXXXX")"
 git clone --no-local --branch main "$HOME/myapp-reviewed" "$APP_WORKSPACE"
 cd "$APP_WORKSPACE"
 git remote remove origin
-git config --local user.name 'Autoloop'
-git config --local user.email 'autoloop@example.invalid'
+git config --local user.name Autoloop
+git config --local user.email autoloop@example.invalid
 mkdir -p .autoloop
 cp "$LOOP_SOURCE/container/autoloop.sh" .autoloop/
 cp "$LOOP_SOURCE/container/codex-cycle.sh" .autoloop/
+cp "$LOOP_SOURCE/container/codex-supervise.py" .autoloop/
 cp "$LOOP_SOURCE/container/config.codex.example" .autoloop/config
 cp "$LOOP_SOURCE/container/verify.sh.example" .autoloop/verify.sh
 cp "$LOOP_SOURCE/examples/codex/autocycle.md" .autoloop/
-# For a repository without an existing AGENTS.md
 cp -n "$LOOP_SOURCE/examples/codex/AGENTS.md" AGENTS.md
+printf '\n/.deploy/\n' >> .gitignore
+install -d -m 700 "$CODEX_STATE" "$CODEX_STATE/.codex"
+install -m 600 "$LOOP_SOURCE/examples/codex/config.toml.example" "$CODEX_STATE/.codex/config.toml"
 ```
 
-Adapt `AGENTS.md` to the app's reviewed `ALLOW`, `DENY` and `URL_CHECK_PATHS`. Add the app build and tests to `.autoloop/verify.sh`, keeping its history scan. Use a `## Next` heading and unchecked entries such as `- [ ] Add a regression test for the settings page` in `BACKLOG.md`. Add `/.deploy/` to `.gitignore` and keep it untracked. Set the loop name and branch in `.autoloop/config` if needed. Commit these setup files in the target clone. Copy the TOML to the private Codex volume via the container's stdin.
+Review the app's `AGENTS.md`, backlog and verify command. Add build and test commands plus a history scan to `.autoloop/verify.sh`. Put a harmless task under `## Next` in `BACKLOG.md`, then commit the setup in the trial clone. Bake app dependencies into the image and make them readable by the sandbox.
 
-```sh
-podman volume create myapp-codex-state
-podman run -dit --name myapp-codex --userns=keep-id \
-  --cap-drop=ALL --security-opt=no-new-privileges \
-  --cpus=2 --memory=2g --pids-limit=256 \
-  -e HOME=/home/codex -e CODEX_HOME=/home/codex/.codex \
-  -v "$APP_WORKSPACE:/workspace:Z" \
-  -v myapp-codex-state:/home/codex:Z,U \
-  myapp-codex-dev sleep infinity
-podman exec -i myapp-codex sh -ec '
-  umask 077
-  mkdir -p "$CODEX_HOME"
-  cat >"$CODEX_HOME/config.toml"
-' <"$LOOP_SOURCE/examples/codex/config.toml.example"
-podman exec myapp-codex codex --version
+Create `Dockerfile` and `compose.yaml` under `$TRIAL_DIR`. The state and workspace mounts need to be writable by the container UID. The example uses the host UID and GID. With a remapped or rootless Docker daemon, check the actual mapping before using a bind mount. Keep SELinux enabled.
+
+```dockerfile
+FROM ghcr.io/gitleaks/gitleaks:v8.30.1 AS gitleaks
+FROM docker.io/library/node:24-bookworm-slim
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates git jq bubblewrap python3 util-linux \
+    && rm -rf /var/lib/apt/lists/* \
+    && npm install --global @openai/codex@0.177.4
+COPY --from=gitleaks /usr/bin/gitleaks /usr/local/bin/gitleaks
+WORKDIR /workspace
 ```
 
-The sample limits the container to two CPUs, 2 GiB of RAM and 256 processes. Check the effective limits with `podman stats --no-stream` and track disk use with `podman system df`. Keep the SELinux mount labels and check Git ownership. If rootless resource limits or sandbox startup fail, resolve the host/runtime compatibility before enabling the loop. Keep the container unprivileged and keep its other security controls enabled.
-
-### Verify isolation, then sign in to ChatGPT
-
-Run the following in the disposable clone before sign-in. The probe checks workspace writes and denies writes to Git metadata and reads of the deployment directory and Codex configuration. It uses the CLI sandbox without invoking an AI model.
+```yaml
+services:
+  codex-dev:
+    build: .
+    user: "${DEV_UID}:${DEV_GID}"
+    init: true
+    command: ["sleep", "infinity"]
+    working_dir: /workspace
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    cpus: 1.0
+    mem_limit: 2g
+    pids_limit: 256
+    environment:
+      HOME: /home/codex
+      CODEX_HOME: /home/codex/.codex
+    volumes:
+      - "${APP_WORKSPACE}:/workspace:Z"
+      - "${CODEX_STATE}:/home/codex:Z"
+```
 
 ```sh
-podman exec myapp-codex sh -ec '
+cd "$TRIAL_DIR"
+docker compose build codex-dev
+docker compose up -d codex-dev
+docker compose exec -T codex-dev codex --version
+docker compose exec -T codex-dev sh -ec '
   mkdir -p .deploy
   TMPDIR=$(mktemp -d)
   export TMPDIR
-  trap '\''rm -rf -- "$TMPDIR"; rm -f .autoloop-sandbox-probe'\'' EXIT
-  codex sandbox -P autoloop -- sh -ec '\''
-    test -r .autoloop/autocycle.md
-    test ! -w .git
-    test ! -r .deploy
-    test ! -r "$CODEX_HOME/config.toml"
-    touch .autoloop-sandbox-probe
-  '\''
+  trap '\''rm -rf -- "$TMPDIR"'\'' EXIT
+  sh .autoloop/codex-cycle.sh --preflight
 '
+docker compose exec codex-dev sh -c 'umask 077; codex login --device-auth'
+docker compose exec -T codex-dev codex login status
 ```
 
-Enable device code login in your ChatGPT security settings or ask your workspace admin. Run login interactively, open the displayed URL on a trusted browser, and enter the one-time code. Use a terminal without log capture for this step. The file-based credentials live at `$CODEX_HOME/auth.json`, with the default directory `$HOME/.codex` when `CODEX_HOME` is unset. The loop configuration uses ChatGPT credentials and clears API key and access-token environment overrides. [ChatGPT sign-in on a headless device](https://learn.chatgpt.com/docs/auth#login-on-headless-devices), [Codex environment variables](https://learn.chatgpt.com/docs/config-file/environment-variables).
+**Pass** when the service runs as the intended non-root account, the preflight exits zero, and login status reports ChatGPT. Device-code login requires account or workspace permission. Use a private interactive terminal for the one-time code. **Stop** if Docker or the kernel prevents sandbox startup or any isolation check fails. **Recover** by checking ownership, mount labels and runtime compatibility, then rerun the probe with all security controls in place. Only the CLI itself needs network access to ChatGPT. Keep the Docker socket, host home, SSH agent and keys, GitHub credentials, cloud credentials, and production files outside the container. [Docker seccomp](https://docs.docker.com/engine/security/seccomp/) · [Headless ChatGPT sign-in](https://learn.chatgpt.com/docs/auth#login-on-headless-devices)
+
+## Phase 2 · One cycle with no host watcher
 
 ```sh
-podman exec -it myapp-codex sh -c 'umask 077; codex login --device-auth'
-podman exec myapp-codex codex login status
+docker compose exec -T -e MAX_CYCLES=1 -e RESULT_TIMEOUT=10 -e POLL=1 \
+  codex-dev sh .autoloop/autoloop.sh
+jq '{status,sha,summary}' "$APP_WORKSPACE/.deploy/cycle.json"
+git -C "$APP_WORKSPACE" log -2 --oneline
+cat "$APP_WORKSPACE/.deploy/request"
 ```
 
-## Run once, then run unattended
+**Pass** when only the selected item is completed, the implementation and backlog commits pass the staged secret scan, the branch moves by fast-forward, and `cycle.json`, `request` and HEAD agree on the SHA. With a disabled watcher the expected stop is a result timeout and exit 1. **Stop** on a policy change, invalid report, failed test, or SHA mismatch. **Recover** by reviewing the feature branch and report. If final tests failed after the fast-forward, review or revert the changes on the target branch before restarting. The loop preserves requests for the operator to reconcile.
 
-Run one cycle with the host watcher still disabled for the trial checkout.
+## Phase 3 · Five and ten cycles, then a restart
+
+Run the following simulated receiver only in the disposable clone, in a separate terminal. It acknowledges the SHA only when it matches the local `main`. It performs no push or deployment.
 
 ```sh
-podman exec -e MAX_CYCLES=1 -e RESULT_TIMEOUT=10 -e POLL=1 \
-  myapp-codex sh .autoloop/autoloop.sh
+cd "$APP_WORKSPACE"
+while sleep 1; do
+  [ -f .deploy/request ] && [ ! -L .deploy/request ] || continue
+  sha=$(cat .deploy/request) || continue
+  [ "$sha" = "$(git rev-parse --verify main)" ] || break
+  [ ! -e ".deploy/result-$sha" ] || continue
+  result_tmp=$(mktemp .deploy/.trial-result.XXXXXX) || break
+  printf '{"status":"ok","sha":"%s"}\n' "$sha" >"$result_tmp"
+  mv -T -- "$result_tmp" ".deploy/result-$sha"
+done
 ```
 
-A successful implementation produces `ready` with the target branch's current SHA and writes a request. With no watcher, the loop then stops on timeout (exit 1). Inspect the local commits, backlog and `.deploy/cycle.json`. A `no-work` result exits successfully without a request. Other statuses stop the loop. Resolve an authentication failure interactively. On an execution error, check login status, ChatGPT usage limits, connectivity and the sandbox before starting again. Interrupted or failed work can remain uncommitted on the feature branch. Review it and restore a clean target branch before restarting.
-
-After reviewing your trial and setting up the target app's separate host deployment with [the host guide](install-host.md), start the loop in a tmux session on the host.
+Use fresh trial clones for the 5-cycle and 10-cycle runs, or reconcile and archive the previous request manually after confirming its result. Supply at least the corresponding number of harmless tasks.
 
 ```sh
-tmux new -s myapp-codex
+docker compose exec -T -e MAX_CYCLES=5 codex-dev sh .autoloop/autoloop.sh
+# In the separate 10-item trial
+docker compose exec -T -e MAX_CYCLES=10 codex-dev sh .autoloop/autoloop.sh
 ```
 
-Run these commands inside that session. `Ctrl-b d` detaches and `tmux attach -t myapp-codex` returns to it.
+**Pass** when each item has its own SHA and one matching result, a second loop on the same workspace stops on the lock, and an interrupted trial with a pending request stops before starting Codex on restart. To exercise interruption, stop only the disposable service while an agent runs, or stop its simulated receiver while it waits. Restart that service and run the one-cycle command again. **Stop** if a request is overwritten, a previous response is accepted on restart, or a runner remains active after its execution timeout. **Recover** by checking the pending SHA and its result. Preserve files with unresolved or failed results while an operator investigates. Once the outcome is known, archive them explicitly and inspect the branch and worktree before resuming.
+
+## Phase 4 · Authorized 24-hour trial and deployment rehearsal
+
+Run this phase only after explicit approval, using a distinct test project and an account with enough allowance. Provide enough harmless work and run the simulated receiver or a separately configured test host. Start the test in tmux and use a private log. A separate Compose run keeps the time limit inside the trial container.
+
+```sh
+tmux new -s codex-soak
+```
 
 ```sh
 umask 077
-mkdir -p "$HOME/.local/state/myapp-codex"
-podman exec myapp-codex sh .autoloop/autoloop.sh \
-  >>"$HOME/.local/state/myapp-codex/loop.log" 2>&1
+docker compose run --rm --no-deps -T -e MAX_CYCLES=1000 codex-dev \
+  timeout --kill-after=20s 24h sh .autoloop/autoloop.sh >>"$TRIAL_DIR/soak.log" 2>&1
 ```
 
-Use `tail -f "$HOME/.local/state/myapp-codex/loop.log"` for loop progress and `journalctl --user-unit autodeploy@myapp.service -f` on the host for deployment. The Codex example discards raw model, authentication, and verification output. Inspect the report's fixed summary with `jq -r '.summary' .deploy/cycle.json` in a private terminal. Run failing verification commands interactively in the same profile when more detail is needed. Treat Codex's private state and the backlog text in cycle reports as sensitive. Rotate or expire loop log files according to your retention requirements.
+```sh
+docker stats --no-stream
+docker system df
+df -h "$APP_WORKSPACE" "$CODEX_STATE"
+tail -f "$TRIAL_DIR/soak.log"
+```
 
-### Stop, roll back or switch agents
+**Pass** when the loop reaches the agreed duration with bounded memory, CPU and disk use, or stops safely at a deliberately exercised allowance or timeout limit. Record any early exit as a partial soak. Exercise deployment separately with an isolated bare repository, a file-based trial remote, a disposable deployment target and the reviewed host script. Start with `autodeploy.sh codex-trial --dry-run`. Confirm only the trial target is selected before exercising the regular `autodeploy.sh codex-trial` request path. Remove the simulated receiver from that test. **Stop** on verification errors, OOM, low disk space, quota exhaustion or a recovery failure. **Recover** by checking logs and request state, restoring resources or allowance, and repeating from a clean trial checkpoint. The repository has no database migration workflow.
 
-- Stop the host path and timer with `systemctl --user disable --now autodeploy@myapp.path autodeploy@myapp.timer`. Check `systemctl --user status autodeploy@myapp.service` for a deployment already in progress. Stopping the watchers leaves an already running service to finish its own rollback handling.
-- Stop the dev container with `podman stop myapp-codex`. Before restarting, inspect any pending request with the host disabled so a stale request cannot trigger a deployment.
-- For an immediate rollback, use the previous known-good image and the app's rollback command in the production clone. With the example deployment, run `APP_TAG=<previous-sha> docker compose up -d --no-build` there, replacing the placeholder first. For a durable rollback, review a new `git revert` commit and deploy that commit through the host workflow. After failed post-merge verification, review the local target branch and revert the faulty changes before resuming.
-- To switch to Claude Code, stop the loop, use a Claude development image and separate state volume, install its [skill](../examples/claude-code/autocycle.md) and replace `.autoloop/config` with the reviewed [Claude Code example](../container/config.example). Switch back with the Codex example. Commit the setup change on the target project and start with one cycle.
+## Settings, safeguards and stopping
 
-## Security and validation
+- `AUTOLOOP_CODEX_TIMEOUT` defaults to 900 seconds and accepts a positive integer. GNU `timeout` sends TERM and escalates after five seconds. A Linux child subreaper cleans up separate process groups and sessions before the control shell proceeds. The supervisor requires Python 3, GNU `timeout`, and a readable Linux procfs. `flock` holds `.deploy/.codex-loop.lock` across verification, agent execution, Git operations and the result wait. Keep that inode in place. `MAX_CYCLES`, `RESULT_TIMEOUT`, and `POLL` govern the loop. There is no automatic retry or API-key fallback. Inspect the recorded status, login and allowance after failures. [Linux child subreaper](https://man7.org/linux/man-pages/man2/PR_SET_CHILD_SUBREAPER.2const.html)
+- A restart with any existing request stops before verification. The running loop only accepts a fresh, matching-SHA result for its own request. It archives its acknowledged request when beginning another cycle. Agent, login and test output stays out of the loop log. Use `jq -r '.summary' .deploy/cycle.json` privately and check the host journal for deployment. Rotate operational logs.
+- With optional acceptance disabled, the protected verify command, the policy and Git state checks, and failed staged gitleaks scans can stop the local fast-forward. Verification after fast-forward and the shared loop can withhold deployment. To add independent acceptance assertions, enable `AUTOLOOP_CODEX_ACCEPTANCE=yes`, track `.autoloop/acceptance.sh` and put trusted helpers and expected data under `.autoloop/`. List any other repository-local harness inputs in `AUTOLOOP_CODEX_ACCEPTANCE_DEPS` as space-separated canonical paths. These inputs must match committed content and contain no untracked files, symlinks or hardlinks. Use app code only as the subject under test. Keep the test oracle and runner out of app code. The shell cannot infer undeclared dependencies of an arbitrary test. Acceptance runs offline with a read-only workspace. Write temporary data to `TMPDIR`.
+- Keep `CODEX_HOME` outside the checkout in a per-project private directory, with the auth cache and logs private. The loop pins its profile, treats the project config as untrusted, and checks isolation before using the model. Keep custom verification scripts and policy inputs in watched paths. The guard can miss a change restored between checks. Keep the host allowlist, history secret scan and offline production build tests. [Codex permissions](https://learn.chatgpt.com/docs/permissions)
+- For unattended operation, run the loop inside tmux and append its output to a private log. `Ctrl-b d` detaches. `docker compose stop codex-dev` stops the isolated trial service. For live systems, disable the host watcher and timer before responding to pending deployment requests. Check for a running host deployment. Use the app's previous known-good image for immediate rollback and a reviewed revert for a durable rollback. The sample deploy command attempts to restore the previous image; investigate any failure to recover.
+- To switch agents, stop the loop, review the request, and use the Claude development image, separate state, [Claude skill](../examples/claude-code/autocycle.md) and [Claude config](../container/config.example). Both variants use `AUTOLOOP_CYCLE_CMD`. To return to Codex, install the current Codex scripts and templates together and run preflight before one trial cycle.
 
-- Give the development container only the app workspace and the dedicated Codex state volume. Keep Docker and Podman sockets, GitHub credentials, SSH keys and agents, cloud credentials, host homes, and the production clone outside it. Avoid host networking and limit development container egress. Only the CLI itself needs ChatGPT connectivity during a cycle.
-- The permission profile protects `.git`, `.autoloop`, root instructions and the backlog from writes, and denies access to `.deploy`. Agent commands and project verification use the same profile with network disabled. Keep project configuration untrusted and use a fresh Codex home without MCP servers, hooks, command approval rules, or external integrations. Preserve isolation when adapting the profile to your toolchain. [Codex permissions](https://learn.chatgpt.com/docs/permissions), [Codex instructions](https://learn.chatgpt.com/docs/agent-configuration/agents-md).
-- The Codex guard watches repository instructions including nested `AGENTS.md` and `AGENTS.override.md`, project `.codex` and `.agents` settings and skills, user-level policy files and directories in the effective `CODEX_HOME`, `$HOME/.agents`, and `/etc/codex`. It also watches local Git config and hooks. Add any custom instruction or policy paths to the guard lists. Auth files, sessions, history, logs and SQLite state in the private Codex directory are excluded from hashing because the CLI can update them normally.
-- Keep the host allowlist, history scan, and offline production tests. The local guard compares snapshots and can miss a change restored between checks. A compromised development container can forge requests, and a host allowlist can still permit harmful code. Secret scanning is heuristic. Treat code and command outputs sent to ChatGPT as data disclosed to the configured workspace.
-- `make test` uses a Codex stub, Git fixtures and a fake host, with no API calls. `make lint` uses ShellCheck. The sandbox probe above uses the real CLI offline. The one-cycle trial uses a real agent, consumes your ChatGPT plan allowance and must be run separately on the intended VM.
+`make test` runs stubs and local Git fixtures. `make lint` runs ShellCheck. `sh tests/test-codex-offline.sh` uses the installed Codex CLI and gitleaks with synthetic credentials and no model invocation. For an npm installation outside system paths, set `CODEX_TEST_RUNTIME_DIR` to just the installed Codex runtime directory. Authenticated agent runs, Docker the trial host integration and the soak require separate validation.
