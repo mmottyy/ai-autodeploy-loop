@@ -34,3 +34,15 @@ persistence = "none"
 
 [permissions.autoloop.network]
 enabled = false
+
+[permissions.autoloop-acceptance.filesystem]
+":minimal" = "read"
+":tmpdir" = "write"
+"/usr/local" = "read"
+
+[permissions.autoloop-acceptance.filesystem.":workspace_roots"]
+"." = "read"
+".deploy" = "deny"
+
+[permissions.autoloop-acceptance.network]
+enabled = false

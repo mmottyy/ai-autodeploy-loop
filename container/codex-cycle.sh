@@ -11,8 +11,31 @@ codex_policy_path() {
     \( -type f -links 1 -printf 'file %m %p\n' -exec sha256sum -- {} + \) -o -exec false {} +
 }
 
+codex_acceptance_tracked() {
+  git ls-files --error-unmatch -- "$1" >/dev/null || return 1
+  git diff --quiet --no-ext-diff --no-textconv HEAD -- "$1" || return 1
+  untracked=$(git ls-files --others -- "$1") || return 1
+  [ -z "$untracked" ]
+}
+
+codex_acceptance_paths() (
+  [ "${AUTOLOOP_CODEX_ACCEPTANCE:-no}" = yes ] || exit 0
+  [ -f .autoloop/acceptance.sh ] || exit 1
+  codex_acceptance_tracked .autoloop/acceptance.sh && codex_acceptance_tracked .autoloop || exit 1
+  set -f
+  for dependency in ${AUTOLOOP_CODEX_ACCEPTANCE_DEPS:-}; do
+    # Only canonical paths inside the checkout are accepted, including their ancestors.
+    case $dependency in /* | -* | .deploy | .deploy/* | .git | .git/*) exit 1 ;; esac
+    canonical=$(realpath -e -- "$dependency") || exit 1
+    [ "$canonical" = "$PWD/$dependency" ] || exit 1
+    codex_acceptance_tracked "$dependency" || exit 1
+    codex_policy_path "$dependency" || exit 1
+  done
+)
+
 codex_guard() (
   # Auth, sessions, history, SQLite state and logs may change normally.
+  codex_acceptance_paths || exit 1
   set -f
   for path in ${CODEX_GUARD_FILES:-}; do
     codex_policy_path "$path" || exit 1
@@ -39,19 +62,44 @@ codex_snapshot() {
   printf '%s\n' "$policy" | LC_ALL=C sort | sha256sum
 }
 
+codex_positive_seconds() {
+  case $1 in "" | 0* | *[!0123456789]*) return 1 ;; esac
+  [ "${#1}" -le 9 ]
+}
+
 codex_cli() {
   subcommand=$1
   shift
   project=$(jq -Rn --arg root "$(pwd -P)" '$root | @json' -r) || return 1
-  env -i PATH="$PATH" HOME="$HOME" CODEX_HOME="$CODEX_HOME" TMPDIR="${TMPDIR:-/tmp}" LANG=C.UTF-8 \
+  set -- env -i PATH="$PATH" HOME="$HOME" CODEX_HOME="$CODEX_HOME" TMPDIR="${TMPDIR:-/tmp}" LANG=C.UTF-8 \
     codex "$subcommand" -c "projects={ $project = { trust_level = \"untrusted\" } }" \
     -c 'approval_policy="never"' -c 'default_permissions="autoloop"' \
     -c 'forced_login_method="chatgpt"' -c 'mcp_servers={}' -c 'notify=[]' \
     --disable hooks --disable apps --disable plugins "$@"
+  if [ "$subcommand" = exec ]; then
+    python3 -I .autoloop/codex-supervise.py "${AUTOLOOP_CODEX_TIMEOUT:-900}" "$@"
+  else
+    "$@" 9>&-
+  fi
+}
+
+codex_lock_workspace() {
+  lock=.deploy/.codex-loop.lock
+  if [ -L "$lock" ] || { [ -e "$lock" ] && [ ! -f "$lock" ]; }; then return 1; fi
+  # Keep this inode for the life of the workspace. Control children inherit
+  # the lock so an interrupted parent cannot admit a competing cycle.
+  exec 9>>"$lock"
+  [ "$(stat -c %h -- "$lock")" -eq 1 ] && flock -n 9
+}
+
+codex_acceptance_sandbox() {
+  codex_cli sandbox -P autoloop-acceptance --include-managed-config -- "$@"
 }
 
 codex_preflight() (
   set -eu
+  command -v timeout >/dev/null 2>&1 || exit 1
+  python3 -I .autoloop/codex-supervise.py --check >/dev/null 2>&1 || exit 1
   # Active execution rules can allow commands outside the sandbox.
   for rules in "$CODEX_HOME/rules" /etc/codex/rules; do
     [ ! -L "$rules" ] || exit 1
@@ -65,7 +113,7 @@ codex_preflight() (
   [ -d .deploy ] && [ ! -L .deploy ] && [ -d .git ] && [ ! -L .git ] || exit 1
   probe=$(mktemp -d ./.autoloop-probe.XXXXXX) || exit 1
   leaf=${probe##*/}
-  trap 'rm -f -- "$probe/write" ".deploy/$leaf" ".git/$leaf" ".autoloop/$leaf"; rmdir -- "$probe"' EXIT
+  trap 'rm -f -- "$probe/write" "$probe/acceptance" ".deploy/$leaf" ".git/$leaf" ".autoloop/$leaf"; rmdir -- "$probe"' EXIT
   trap 'exit 1' HUP INT TERM
   netns=$(readlink /proc/self/ns/net) || exit 1
   # shellcheck disable=SC2016 # the probe runs in the child shell
@@ -75,7 +123,7 @@ codex_preflight() (
     for protected_dir in .deploy .git .autoloop; do
       if (: >"$protected_dir/$1") 2>/dev/null; then exit 1; fi
     done
-    for protected_file in "$2" .autoloop/codex-cycle.sh .autoloop/verify.sh \
+    for protected_file in "$2" .autoloop/codex-cycle.sh .autoloop/codex-supervise.py .autoloop/verify.sh \
       .autoloop/acceptance.sh .git/config .git/HEAD .gitignore .gitattributes BACKLOG.md AGENTS.md AGENTS.override.md; do
       if [ -f "$protected_file" ] && (: >>"$protected_file") 2>/dev/null; then exit 1; fi
     done
@@ -84,7 +132,18 @@ codex_preflight() (
     [ "$sandbox_netns" != "$4" ]
     printf "ok\n" >"./$1/write"
   ' sh "$leaf" "${CODEX_CONTROL_SCRIPT:-.autoloop/autoloop.sh}" "$CODEX_HOME" "$netns" >/dev/null 2>&1 || exit 1
-  [ "$(cat "$probe/write")" = ok ]
+  [ "$(cat "$probe/write")" = ok ] || exit 1
+  if [ "${AUTOLOOP_CODEX_ACCEPTANCE:-no}" = yes ]; then
+    # shellcheck disable=SC2016 # variables belong to the sandboxed shell
+    codex_acceptance_sandbox sh -ec '
+      [ -r .autoloop/acceptance.sh ]
+      ! ls -A .deploy >/dev/null 2>&1 || exit 1
+      if (: >>"$1") 2>/dev/null; then exit 1; fi
+      [ "$(readlink /proc/self/ns/net)" != "$2" ]
+      printf "ok\n"
+    ' sh "$probe/write" "$netns" >"$probe/acceptance" 2>/dev/null || exit 1
+    [ "$(cat "$probe/acceptance")" = ok ] || exit 1
+  fi
 )
 
 codex_request_absent() {
@@ -97,18 +156,25 @@ codex_report_field() {
     jq -er --arg key "$1" '.[$key] | select(type == "string")' .deploy/cycle.json 2>/dev/null
 }
 
-codex_result_ok() {
+codex_request_matches() {
+  [ -d .deploy ] && [ ! -L .deploy ] && [ -f .deploy/request ] &&
+    [ ! -L .deploy/request ] && [ "$(stat -c %h -- .deploy/request)" -eq 1 ] &&
+    printf '%s\n' "$1" | cmp -s - .deploy/request
+}
+
+codex_result_status() {
   result_file=.deploy/result-$1
-  [ -f "$result_file" ] && [ ! -L "$result_file" ] &&
-    [ "$(stat -c %h -- "$result_file")" -eq 1 ] &&
-    jq -es --arg sha "$1" 'length == 1 and (.[0] | .status == "ok" and .sha == $sha)' \
-      "$result_file" >/dev/null 2>&1
+  codex_request_matches "$1" && [ -f "$result_file" ] && [ ! -L "$result_file" ] &&
+    [ "$(stat -c %h -- "$result_file")" -eq 1 ] && [ "$result_file" -nt .deploy/request ] ||
+    return 1
+  jq -ers --arg sha "$1" '
+    if length == 1 and .[0].sha == $sha then .[0].status else null end
+    | select(. == "ok" or . == "fail" or . == "needs-human")
+  ' "$result_file" 2>/dev/null
 }
 
 codex_archive_request() {
-  [ -d .deploy ] && [ ! -L .deploy ] && [ -f .deploy/request ] &&
-    [ ! -L .deploy/request ] && [ "$(stat -c %h -- .deploy/request)" -eq 1 ] && codex_result_ok "$1" &&
-    printf '%s\n' "$1" | cmp -s - .deploy/request || return 1
+  [ "$(codex_result_status "$1")" = ok ] || return 1
   # Only hand off a request this invocation published and saw acknowledged.
   archive=.deploy/request-$1
   [ ! -e "$archive" ] && [ ! -L "$archive" ] &&
@@ -159,13 +225,22 @@ check_policy() {
 }
 
 codex_sandbox_verify() {
-  codex_cli sandbox -- sh .autoloop/verify.sh </dev/null >/dev/null 2>&1 || return 1
-  if [ "${AUTOLOOP_CODEX_ACCEPTANCE:-no}" = yes ]; then
-    codex_cli sandbox -- sh .autoloop/acceptance.sh </dev/null >/dev/null 2>&1 || return 1
+  if [ "${AUTOLOOP_CODEX_ACCEPTANCE:-no}" != yes ]; then
+    codex_cli sandbox -- sh .autoloop/verify.sh </dev/null >/dev/null 2>&1
+    return
   fi
+  acceptance_before=$(codex_snapshot) || return 1
+  codex_cli sandbox -- sh .autoloop/verify.sh </dev/null >/dev/null 2>&1 || return 1
+  acceptance_after=$(codex_snapshot) || return 1
+  [ "$acceptance_before" = "$acceptance_after" ] || return 1
+  codex_acceptance_sandbox sh .autoloop/acceptance.sh </dev/null >/dev/null 2>&1
 }
 
 codex_main() {
+  codex_positive_seconds "${AUTOLOOP_CODEX_TIMEOUT:-900}" || fail "invalid AUTOLOOP_CODEX_TIMEOUT"
+  if [ ! .deploy/.codex-loop.lock -ef "/proc/$$/fd/9" ] || ! flock -n 9; then
+    fail "start the Codex cycle through the locked loop"
+  fi
   branch=$(git branch --show-current)
   workspace=$(git status --porcelain) || fail "could not read the working tree"
   [ -n "$branch" ] && [ -z "$workspace" ] || fail "expected a clean branch"
@@ -216,13 +291,17 @@ codex_main() {
     printf '\nSelected BACKLOG.md entry (line %s)\n%s\n' "$selection" "$item"
   } >"$scratch/prompt"
   check_policy
-  agent_ok=yes
+  agent_status=0
   codex_cli exec --strict-config --ephemeral --color never \
-    --output-last-message "$scratch/response.json" - <"$scratch/prompt" >/dev/null 2>&1 || agent_ok=no
+    --output-last-message "$scratch/response.json" - <"$scratch/prompt" >/dev/null 2>&1 || agent_status=$?
   check_policy
-  if [ "$agent_ok" != yes ]; then
-    report error "" "Codex exec failed (check login, usage limits, connectivity and sandbox)"
-  fi
+  case $agent_status in
+    0) ;;
+    124 | 137)
+      printf '%s\n' 'codex cycle: execution timed out or was killed' >&2
+      report error "" "Codex execution timed out or was killed" ;;
+    *) report error "" "Codex exec failed (check login, usage limits, connectivity and sandbox)" ;;
+  esac
   [ -s "$scratch/response.json" ] || fail "no cycle.json (Codex returned no report)"
   status=$(jq -ers '
     if length == 1 and (.[0] | type == "object") then .[0].status else null end

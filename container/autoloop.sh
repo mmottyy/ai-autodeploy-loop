@@ -111,12 +111,20 @@ wait_result() { # wait_result <SHA> -> prints the result status (or "timeout")
   waited=0
   while [ "$waited" -lt "$RESULT_TIMEOUT" ]; do
     r=.deploy/result-$1
+    if [ "$GUARD_CODEX" = yes ] && { [ -e "$r" ] || [ -L "$r" ]; }; then
+      codex_result_status "$1"
+      return
+    fi
     if [ -f "$r" ] && [ ! -L "$r" ]; then
       json_field "$r" status
       return
     fi
-    sleep "$POLL"
-    waited=$((waited + POLL))
+    delay=$POLL
+    if [ "$GUARD_CODEX" = yes ] && [ "$delay" -gt "$((RESULT_TIMEOUT - waited))" ]; then
+      delay=$((RESULT_TIMEOUT - waited))
+    fi
+    sleep "$delay"
+    waited=$((waited + delay))
   done
   echo timeout
 }
@@ -188,6 +196,16 @@ main() {
   load_config
   [ ! -L .deploy ] || stop ".deploy is a symlink"
   mkdir -p .deploy
+  if [ "$GUARD_CODEX" = yes ]; then
+    codex_lock_workspace || stop "Codex workspace is locked or the lock is unsafe"
+    codex_request_absent || stop "an existing deploy request needs human review"
+    if ! codex_positive_seconds "$POLL" || ! codex_positive_seconds "$RESULT_TIMEOUT"; then
+      stop "POLL and RESULT_TIMEOUT must be positive integer seconds" 2
+    fi
+    if [ "$MAX_CYCLES" != 0 ] && ! codex_positive_seconds "$MAX_CYCLES"; then
+      stop "MAX_CYCLES must be a nonnegative integer" 2
+    fi
+  fi
   BASE=$(guard_hash) || stop "could not record watched files"
   if [ "$GUARD_CODEX" = yes ]; then
     codex_preflight || stop "Codex sandbox preflight failed"
@@ -273,7 +291,6 @@ main() {
     case $result in
       ok)
         if [ "$GUARD_CODEX" = yes ]; then
-          codex_result_ok "$sha" || stop "invalid deploy result"
           completed_request=$sha
         fi
         log "deploy ok: $sha" ;;

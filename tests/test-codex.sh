@@ -7,7 +7,7 @@ trap 'rm -rf -- "$TEST_ROOT"' EXIT
 export GIT_AUTHOR_NAME=test GIT_COMMITTER_NAME=test
 export GIT_AUTHOR_EMAIL=test@example.invalid GIT_COMMITTER_EMAIL=test@example.invalid
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
-unset AUTOLOOP_CONFIG AUTOLOOP_CODEX_ACCEPTANCE
+unset AUTOLOOP_CONFIG AUTOLOOP_CODEX_ACCEPTANCE AUTOLOOP_CODEX_ACCEPTANCE_DEPS AUTOLOOP_CODEX_TIMEOUT
 
 mkdir "$TEST_ROOT/bin"
 export PATH="$TEST_ROOT/bin:$PATH"
@@ -20,6 +20,7 @@ CASE=$(dirname "$HOME")
 MODE=$(cat "$CASE/mode")
 export CASE MODE
 [ -z "${OPENAI_API_KEY:-}${CODEX_API_KEY:-}${CODEX_ACCESS_TOKEN:-}${OTHER_TOKEN:-}" ]
+[ ! -e "/proc/$$/fd/9" ]
 [ "$1" = -c ]
 case $2 in 'projects={ "'*'" = { trust_level = "untrusted" } }') ;; *) exit 2 ;; esac
 shift 2
@@ -43,6 +44,12 @@ case $operation in
     echo 'Logged in using ChatGPT' >&2
     exit 0 ;;
   sandbox)
+    if [ "$1" = -P ]; then
+      [ "$1 $2 $3 $4" = '-P autoloop-acceptance --include-managed-config --' ]
+      shift 4
+      if [ "$2" = -ec ]; then printf 'ok\n'; exit 0; fi
+      exec "$@"
+    fi
     [ "$1" = -- ]
     shift
     if [ "$2" = -ec ]; then
@@ -75,6 +82,13 @@ fi
 case $(git branch --show-current) in feat/*) ;; *) exit 2 ;; esac
 echo call >>"$CASE/calls"
 case $MODE in
+  hold)
+    while [ ! -f "$CASE/release-agent" ]; do sleep 0.05; done ;;
+  agent-timeout)
+    setsid sh -c 'trap "" TERM; echo "$$" >"$CASE/tool.pid"; exec sleep 20' &
+    wait ;;
+  acceptance-dep-edit)
+    printf '# modified by agent\nexit 0\n' >test-fixtures/helper.sh ;;
   exit) echo fixture-secret; exit 3 ;;
   quota) echo 'You have reached your usage limit: fixture-secret' >&2; exit 1 ;;
   no-json) exit 0 ;;
@@ -135,7 +149,7 @@ setup() {
   cp "$ROOT/examples/codex/config.toml.example" "$state/config.toml"
   printf '{"token":"fixture-secret"}\n' >"$state/auth.json"
   cp "$ROOT/container/config.codex.example" .autoloop/config
-  cp "$ROOT/container/codex-cycle.sh" .autoloop/codex-cycle.sh
+  cp "$ROOT/container/codex-cycle.sh" "$ROOT/container/codex-supervise.py" .autoloop/
   cp "$ROOT/examples/codex/autocycle.md" .autoloop/autocycle.md
   printf '.deploy/\n' >.gitignore
   cat >BACKLOG.md <<'EOF'
@@ -171,6 +185,26 @@ EOF
       printf 'export AUTOLOOP_CODEX_ACCEPTANCE=yes\n' >>.autoloop/config
     fi
   fi
+  case $MODE in
+    acceptance-dep-*)
+      mkdir test-fixtures
+      printf 'exit 0\n' >test-fixtures/harness-target.sh
+      if [ "$MODE" = acceptance-dep-link ]; then
+        ln -s harness-target.sh test-fixtures/helper.sh
+      else
+        printf 'exit 0\n' >test-fixtures/helper.sh
+      fi
+      cat >>.autoloop/config <<'EOF'
+export AUTOLOOP_CODEX_ACCEPTANCE=yes
+export AUTOLOOP_CODEX_ACCEPTANCE_DEPS=test-fixtures/helper.sh
+EOF
+      cat >.autoloop/acceptance.sh <<'EOF'
+set -eu
+sh test-fixtures/helper.sh
+echo checked >>"$CASE/acceptance-calls"
+EOF
+      ;;
+  esac
   if [ "$MODE" = tracked-auth ]; then
     mkdir .codex
     cp "$state/auth.json" .codex/auth.json
@@ -187,6 +221,9 @@ if [ "$MODE" = loop-verify-fails ] &&
 if [ "$MODE" = edit-during-verify ] && [ -f app.txt ]; then
   printf '# changed\n' >>.autoloop/verify.sh
 fi
+if [ "$MODE" = acceptance-dep-verify ] && [ -f app.txt ]; then
+  printf 'exit 1\n' >test-fixtures/helper.sh
+fi
 if [ "$MODE" = request-during-verify ] && [ "$(wc -l <"$CASE/verifies")" -eq 4 ]; then
   printf 'external-owner\n' >.deploy/request
 fi
@@ -199,7 +236,9 @@ EOF
 run() {
   code=0
   OPENAI_API_KEY=fixture-secret CODEX_API_KEY=fixture-secret CODEX_ACCESS_TOKEN=fixture-secret OTHER_TOKEN=fixture-secret \
-    MAX_CYCLES="${1:-1}" POLL=1 RESULT_TIMEOUT=2 sh "$ROOT/container/autoloop.sh" >"$CASE/log" 2>&1 || code=$?
+    MAX_CYCLES="${1:-1}" POLL="${TEST_POLL:-1}" RESULT_TIMEOUT="${TEST_RESULT_TIMEOUT:-2}" \
+    AUTOLOOP_CODEX_TIMEOUT="${TEST_CODEX_TIMEOUT:-900}" sh "$ROOT/container/autoloop.sh" \
+    >"${RUN_LOG:-$CASE/log}" 2>&1 || code=$?
   if grep -q fixture-secret "$CASE/log"; then
     echo "FAIL ($MODE): a credential reached the loop log"
     exit 1
@@ -216,7 +255,7 @@ check_stop() {
   fi
 }
 
-for mode in ready state acceptance-off; do
+for mode in ready state acceptance-off acceptance-dep-valid; do
   setup "$mode"
   (
     until [ -f .deploy/request ]; do sleep 0.05; done
@@ -400,3 +439,98 @@ run
 [ "$code" -eq 1 ] && [ -e .deploy/request ] && grep -q 'no deploy result within' "$CASE/log"
 [ "$(wc -l <"$CASE/calls")" -eq 1 ]
 echo 'ok - deploy result timeout'
+
+setup agent-timeout
+TEST_CODEX_TIMEOUT=2 run
+check_stop 'the cycle reported an error'
+jq -e '.summary == "Codex execution timed out or was killed"' .deploy/cycle.json >/dev/null
+[ -s "$CASE/tool.pid" ]
+if kill -0 "$(cat "$CASE/tool.pid")" 2>/dev/null; then
+  echo 'FAIL: a tool in a separate session survived the timeout'
+  exit 1
+fi
+[ "$(git rev-parse HEAD)" = "$original" ] && [ ! -e "$CASE/scans" ]
+echo 'ok - timeout reaps a TERM-ignoring tool in a separate session'
+
+setup invalid-cycles
+run unlimited
+check_stop 'MAX_CYCLES must be a nonnegative integer' 2
+[ ! -e "$CASE/verifies" ] && [ ! -e "$CASE/calls" ]
+
+setup invalid-poll
+TEST_POLL=0 run
+check_stop 'POLL and RESULT_TIMEOUT must be positive integer seconds' 2
+[ ! -e "$CASE/verifies" ] && [ ! -e "$CASE/calls" ]
+
+setup hold
+(
+  TEST_RESULT_TIMEOUT=10 run
+  printf '%s\n' "$code" >"$CASE/first-exit"
+) &
+owner=$!
+wait_for_file() {
+  for _ in $(seq 1 100); do
+    [ -s "$1" ] && return 0
+    sleep 0.05
+  done
+  return 1
+}
+wait_for_file "$CASE/calls"
+RUN_LOG="$CASE/competitor.log" run
+[ "$code" -eq 1 ] && grep -q 'workspace is locked' "$CASE/competitor.log"
+[ "$(wc -l <"$CASE/calls")" -eq 1 ]
+touch "$CASE/release-agent"
+wait_for_file .deploy/request
+RUN_LOG="$CASE/competitor.log" run
+[ "$code" -eq 1 ] && grep -q 'workspace is locked' "$CASE/competitor.log"
+sha=$(cat .deploy/request)
+printf '{"status":"ok","sha":"%s"}\n' "$sha" >.deploy/.test-result
+mv -- .deploy/.test-result ".deploy/result-$sha"
+wait "$owner"
+[ "$(cat "$CASE/first-exit")" -eq 0 ] && [ "$(wc -l <"$CASE/calls")" -eq 1 ]
+echo 'ok - workspace lock covers agent execution and deploy-result wait'
+
+# Retrying the process must never advance from a prior invocation's request.
+for mode in pending-at-restart acknowledged-at-restart; do
+  setup "$mode"
+  mkdir .deploy
+  printf '%s\n' "$original" >.deploy/request
+  if [ "$mode" = acknowledged-at-restart ]; then
+    printf '{"status":"ok","sha":"%s"}\n' "$original" >".deploy/result-$original"
+  fi
+  run
+  [ "$code" -eq 1 ] && [ "$(cat .deploy/request)" = "$original" ]
+  [ ! -e "$CASE/verifies" ] && [ ! -e "$CASE/calls" ]
+  grep -q 'existing deploy request' "$CASE/log"
+  echo "ok - $mode"
+done
+
+setup stale-result
+(
+  until [ -f .deploy/request ]; do sleep 0.05; done
+  sha=$(cat .deploy/request)
+  printf '{"status":"ok","sha":"%s"}\n' "$sha" >.deploy/.test-result
+  touch -t 200001010000 .deploy/.test-result
+  mv -- .deploy/.test-result ".deploy/result-$sha"
+) &
+host=$!
+run 2
+kill "$host" 2>/dev/null || true
+wait "$host" 2>/dev/null || true
+[ "$code" -eq 1 ] && [ "$(wc -l <"$CASE/calls")" -eq 1 ]
+grep -q 'invalid deploy result' "$CASE/log"
+echo 'ok - matching SHA in a stale result cannot advance the loop'
+
+for mode in acceptance-dep-edit acceptance-dep-verify; do
+  setup "$mode"
+  run
+  check_stop 'could not compare watched files'
+  [ "$(git rev-parse HEAD)" = "$original" ] && [ ! -e "$CASE/scans" ]
+  # Only the startup acceptance test may run, before the dependency is changed.
+  [ "$(wc -l <"$CASE/acceptance-calls")" -eq 1 ]
+done
+
+setup acceptance-dep-link
+run
+check_stop 'could not record watched files'
+[ ! -e "$CASE/verifies" ] && [ ! -e "$CASE/calls" ]
