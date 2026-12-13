@@ -20,10 +20,19 @@ CODEX_SOURCE_ONLY=yes
 # shellcheck source=container/codex-cycle.sh
 . ./.autoloop/codex-cycle.sh
 unset CODEX_SOURCE_ONLY
-codex_preflight
-echo 'ok - real CLI passed V1 preflight without a nested sandbox'
 
-codex_cli exec --dangerously-bypass-approvals-and-sandbox --help >"$offline_dir/exec-help.txt"
+if (unset AUTOLOOP_CODEX_ISOLATION; codex_preflight) 2>"$offline_dir/preflight.log"; then exit 1; fi
+grep -Fq 'set AUTOLOOP_CODEX_ISOLATION=docker' "$offline_dir/preflight.log"
+echo 'ok - the runner requires an explicit Docker opt-in'
+
+# The stub regression suite checks the Docker gate with process-status fixtures.
+# Stub only that gate here so the real CLI can be checked offline on a host.
+codex_check_docker() { [ "${AUTOLOOP_CODEX_ISOLATION:-}" = docker ]; }
+export AUTOLOOP_CODEX_ISOLATION=docker
+codex_preflight
+echo 'ok - real CLI passed the CLI portion of V1 preflight'
+
+codex_cli exec --help >"$offline_dir/exec-help.txt"
 grep -Fq -- '--dangerously-bypass-approvals-and-sandbox' "$offline_dir/exec-help.txt"
 echo 'ok - real CLI accepts the externally isolated exec flag'
 
@@ -51,4 +60,4 @@ gitleaks git --pre-commit --staged --redact --ignore-gitleaks-allow \
 [ "$code" -eq 1 ] && grep -Eq 'leaks found: 1' "$offline_dir/leaks.log"
 if grep -Eq 'ghp_[0-9a-f]{36}' "$offline_dir/leaks.log"; then exit 1; fi
 echo 'ok - real gitleaks rejected and redacted the synthetic secret'
-echo 'Offline checks: 6 passed, 0 failed'
+echo 'Offline checks: 7 passed, 0 failed'

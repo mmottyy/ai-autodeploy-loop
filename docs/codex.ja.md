@@ -6,7 +6,7 @@ Codex はサイクルごとに新しい `codex exec` セッションで1項目�
 
 ## V1 の隔離境界
 
-V1 の隔離境界は専用の Docker 開発コンテナです。サイクルは `codex exec --dangerously-bypass-approvals-and-sandbox` を使い、Codex 内部のサンドボックスと承認プロンプトを無効にします。通常の検証スクリプトも同じ開発コンテナで実行します。Docker 標準 seccomp、非 root、`cap_drop: [ALL]`、`no-new-privileges`、ホストの SELinux Enforcing と Docker の SELinux ラベルを使います。開発コンテナには専用ワークスペースと専用 Codex 状態ディレクトリだけをホストからマウントします。Docker ソケット、ホストのホーム、SSH キーやエージェント、GitHub・クラウド認証情報、本番ファイルはコンテナ外に置きます。ホスト上で Codex サイクルを直接実行しないでください。[Codex CLI の実行オプション](https://learn.chatgpt.com/docs/developer-commands?surface=cli) · [Docker seccomp](https://docs.docker.com/engine/security/seccomp/) · [Docker の SELinux マウントラベル](https://docs.docker.com/engine/storage/bind-mounts/#configure-the-selinux-label)
+V1 の隔離境界は専用の Docker 開発コンテナです。`.autoloop/config` の `export AUTOLOOP_CODEX_ISOLATION=docker` で、この方式を明示的に選びます。設定が未指定、不明な値、または隔離検査に失敗した場合は、Codex を起動せず停止します。サイクルは `codex exec --dangerously-bypass-approvals-and-sandbox` を使い、Codex 内部のサンドボックスと承認プロンプトを無効にします。通常の検証スクリプトも同じ開発コンテナで実行します。Docker 標準 seccomp、非 root、`cap_drop: [ALL]`、`no-new-privileges`、ホストの SELinux Enforcing と Docker の SELinux ラベルを使います。開発コンテナには専用ワークスペースと専用 Codex 状態ディレクトリだけをホストからマウントします。Docker ソケット、ホストのホーム、SSH キーやエージェント、GitHub・クラウド認証情報、本番ファイルはコンテナ外に置きます。ホスト上で Codex サイクルを直接実行しないでください。[Codex CLI の実行オプション](https://learn.chatgpt.com/docs/developer-commands?surface=cli) · [Docker seccomp](https://docs.docker.com/engine/security/seccomp/) · [Docker の SELinux マウントラベル](https://docs.docker.com/engine/storage/bind-mounts/#configure-the-selinux-label)
 
 内部サンドボックスを使う設計では、エージェントと検証コードをワークスペース内の許可パスに絞り、認証状態とデプロイ用ファイルを隠し、通信を制限する想定でした。V1 では同じ UID で動く Codex とテストコードが `CODEX_HOME` の ChatGPT 認証情報、`.git`、検証・制御ファイル、`.deploy/` を読み書きできます。コンテナから到達可能な宛先への通信も可能です。認証情報やソースの流出、検証結果の改変、デプロイ要求・応答の偽造が残存リスクです。監視ファイルのハッシュ、ロック、秘密検査、SHA 照合は通常の運用ミスや一部の変更を検出するための仕組みで、同じ UID に対するアクセス制御にはなりません。偽造リクエストにもホスト側の既存ポリシーとデプロイ前の検証が適用されます。専用の試験用アカウントと使い捨てクローンで検証してください。将来の設計は [V3 設計メモ](codex-v3.md) に記録しています。
 
@@ -178,7 +178,7 @@ grep -qx 'codex-cli 0.177.4' "$EVIDENCE/codex-version.txt"
 
 ### ログイン前に Docker の隔離と CLI 設定を確認する
 
-Docker の SELinux サポートとコンテナのラベル、標準 seccomp の有効状態、実効 capability、`no-new-privileges` を確認する。`--preflight` は CLI とタイムアウト監視の前提、MCP と実行ルールの設定を検査する。確認が失敗したらログイン前に停止し、非公開の `preflight.log` を確認する。所有権・ラベルの確認は試験専用のマウントで行い、Docker やホストの保護設定を緩めない。
+Docker の SELinux サポートとコンテナのラベル、標準 seccomp の有効状態、実効 capability、`no-new-privileges` を確認する。`--preflight` はモードの明示指定、Docker の `/.dockerenv` マーカー、プロセスの UID・capability・`no-new-privileges`・seccomp フィルターを確認してから、CLI とタイムアウト監視の前提、MCP と実行ルールを検査する。標準 seccomp プロファイルの指定と SELinux Enforcing はホスト側のコマンドで確認する。確認が失敗したらログイン前に停止し、非公開の `preflight.log` を確認する。所有権・ラベルの確認は試験専用のマウントで行い、Docker やホストの保護設定を緩めない。
 
 ```sh
 {
@@ -192,13 +192,8 @@ Docker の SELinux サポートとコンテナのラベル、標準 seccomp の�
   test -n "$(docker inspect --format '{{.ProcessLabel}}' "$cid")"
   test -n "$(docker inspect --format '{{.MountLabel}}' "$cid")"
   dc exec -T codex-dev sh -ec '
-    test "$(id -u)" -ne 0
-    grep -E "^(Cap(Prm|Eff|Bnd)|NoNewPrivs|Seccomp):" /proc/self/status
-    for field in CapPrm CapEff CapBnd; do
-      grep -Eq "^${field}:[[:space:]]+0+$" /proc/self/status
-    done
-    grep -Eq "^NoNewPrivs:[[:space:]]+1$" /proc/self/status
-    grep -Eq "^Seccomp:[[:space:]]+2$" /proc/self/status
+    grep -E "^(Uid|Cap(Prm|Eff|Bnd)|NoNewPrivs|Seccomp):" /proc/self/status
+    . ./.autoloop/config
     sh .autoloop/codex-cycle.sh --preflight
   '
 } >"$EVIDENCE/preflight.log" 2>&1

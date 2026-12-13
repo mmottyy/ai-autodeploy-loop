@@ -44,9 +44,29 @@ codex_positive_seconds() {
   [ "${#1}" -le 9 ]
 }
 
+codex_check_docker() (
+  [ "${AUTOLOOP_CODEX_ISOLATION:-}" = docker ] ||
+    fail "set AUTOLOOP_CODEX_ISOLATION=docker to opt in to the Docker-only Codex mode"
+  [ -f "/.dockerenv" ] || fail "Docker container marker /.dockerenv is missing"
+  awk '
+    $1 == "Uid:" { nonroot = $3 ~ /^[1-9][0-9]*$/ }
+    $1 == "CapPrm:" { permitted = $2 ~ /^0+$/ }
+    $1 == "CapEff:" { effective = $2 ~ /^0+$/ }
+    $1 == "CapBnd:" { bounding = $2 ~ /^0+$/ }
+    $1 == "NoNewPrivs:" { no_new_privs = $2 == 1 }
+    $1 == "Seccomp:" { seccomp_filter = $2 == 2 }
+    END { exit !(nonroot && permitted && effective && bounding && no_new_privs && seccomp_filter) }
+  ' /proc/self/status ||
+    fail "Docker isolation check requires non-root, no capabilities, no-new-privileges and a seccomp filter"
+)
+
 codex_cli() {
   subcommand=$1
   shift
+  if [ "$subcommand" = exec ]; then
+    codex_check_docker || return 1
+    set -- --dangerously-bypass-approvals-and-sandbox "$@"
+  fi
   project=$(jq -Rn --arg root "$(pwd -P)" '$root | @json' -r) || return 1
   set -- env -i PATH="$PATH" HOME="$HOME" CODEX_HOME="$CODEX_HOME" TMPDIR="${TMPDIR:-/tmp}" LANG=C.UTF-8 \
     codex "$subcommand" -c "projects={ $project = { trust_level = \"untrusted\" } }" \
@@ -70,6 +90,7 @@ codex_lock_workspace() {
 
 codex_preflight() (
   set -eu
+  codex_check_docker || exit 1
   command -v timeout >/dev/null 2>&1 || exit 1
   python3 -I .autoloop/codex-supervise.py --check >/dev/null 2>&1 || exit 1
   # Keep this unattended profile free of local execution rules and MCP servers.
@@ -218,8 +239,7 @@ codex_main() {
   } >"$scratch/prompt"
   check_policy
   agent_status=0
-  # The development container provides the only execution isolation.
-  codex_cli exec --dangerously-bypass-approvals-and-sandbox --strict-config --ephemeral --color never \
+  codex_cli exec --strict-config --ephemeral --color never \
     --output-last-message "$scratch/response.json" - <"$scratch/prompt" >/dev/null 2>&1 || agent_status=$?
   check_policy
   case $agent_status in
@@ -293,6 +313,7 @@ if [ "${CODEX_SOURCE_ONLY:-no}" != yes ]; then
   umask 077
   case ${1:-} in
     --verify)
+      codex_check_docker || exit 1
       exec env -i PATH="$PATH" HOME="$HOME" CODEX_HOME="$CODEX_HOME" TMPDIR="${TMPDIR:-/tmp}" LANG=C.UTF-8 \
         sh .autoloop/verify.sh </dev/null >/dev/null 2>&1 9>&- ;;
     --preflight) codex_preflight ;;

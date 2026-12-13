@@ -3,6 +3,9 @@ AUTOLOOP_CYCLE_CMD='sh .autoloop/codex-cycle.sh'
 AUTOLOOP_VERIFY_CMD='sh .autoloop/codex-cycle.sh --verify'
 export AUTOLOOP_VERIFY_CMD
 
+# Opt in only in the hardened Docker development container.
+export AUTOLOOP_CODEX_ISOLATION=docker
+
 AUTOLOOP_NAME=myapp
 # AUTOLOOP_BRANCH=main
 AUTOLOOP_GUARD_CODEX=yes

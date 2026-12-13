@@ -7,7 +7,7 @@ trap 'rm -rf -- "$TEST_ROOT"' EXIT
 export GIT_AUTHOR_NAME=test GIT_COMMITTER_NAME=test
 export GIT_AUTHOR_EMAIL=test@example.invalid GIT_COMMITTER_EMAIL=test@example.invalid
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
-unset AUTOLOOP_CONFIG AUTOLOOP_CODEX_TIMEOUT
+unset AUTOLOOP_CONFIG AUTOLOOP_CODEX_ISOLATION AUTOLOOP_CODEX_TIMEOUT
 
 mkdir "$TEST_ROOT/bin"
 export PATH="$TEST_ROOT/bin:$PATH"
@@ -19,6 +19,7 @@ shift
 CASE=$(dirname "$HOME")
 MODE=$(cat "$CASE/mode")
 export CASE MODE
+printf '%s\n' "$operation" >>"$CASE/codex-operations"
 [ -z "${OPENAI_API_KEY:-}${CODEX_API_KEY:-}${CODEX_ACCESS_TOKEN:-}${OTHER_TOKEN:-}" ]
 [ ! -e "/proc/$$/fd/9" ]
 [ "$1" = -c ]
@@ -40,6 +41,7 @@ case $operation in
     case $MODE in
       auth) echo 'Not logged in: fixture-secret' >&2; exit 1 ;;
       api-auth) echo 'API key configured: fixture-secret' >&2; exit 0 ;;
+      isolation-lost-after-login) rm -f "$CASE/docker-marker" ;;
     esac
     echo 'Logged in using ChatGPT' >&2
     exit 0 ;;
@@ -128,7 +130,28 @@ setup() {
   cp "$ROOT/examples/codex/config.toml.example" "$state/config.toml"
   printf '{"token":"fixture-secret"}\n' >"$state/auth.json"
   cp "$ROOT/container/config.codex.example" .autoloop/config
-  cp "$ROOT/container/codex-cycle.sh" "$ROOT/container/codex-supervise.py" .autoloop/
+  # Substitute just the OS inputs in the fixture, with $CASE resolved by the fixture script.
+  # shellcheck disable=SC2016
+  sed -e 's|"/\.dockerenv"|"$CASE/docker-marker"|' -e 's| /proc/self/status| "$CASE/process-status"|' \
+    "$ROOT/container/codex-cycle.sh" >.autoloop/codex-cycle.sh
+  cp "$ROOT/container/codex-supervise.py" .autoloop/
+  cat >"$CASE/process-status" <<'EOF'
+Uid: 1000 1000 1000 1000
+CapPrm: 0000000000000000
+CapEff: 0000000000000000
+CapBnd: 0000000000000000
+NoNewPrivs: 1
+Seccomp: 2
+EOF
+  if [ "$MODE" != no-docker-marker ]; then touch "$CASE/docker-marker"; fi
+  case $MODE in
+    isolation-unset) sed -i '/^export AUTOLOOP_CODEX_ISOLATION=/d' .autoloop/config ;;
+    isolation-unknown) sed -i 's/AUTOLOOP_CODEX_ISOLATION=docker/AUTOLOOP_CODEX_ISOLATION=other/' .autoloop/config ;;
+    docker-root) sed -i 's/^Uid:.*/Uid: 0 0 0 0/' "$CASE/process-status" ;;
+    docker-capabilities) sed -i 's/^CapBnd:.*/CapBnd: 0000000000000001/' "$CASE/process-status" ;;
+    docker-privilege-gain) sed -i 's/^NoNewPrivs:.*/NoNewPrivs: 0/' "$CASE/process-status" ;;
+    docker-no-seccomp) sed -i 's/^Seccomp:.*/Seccomp: 0/' "$CASE/process-status" ;;
+  esac
   cp "$ROOT/examples/codex/autocycle.md" .autoloop/autocycle.md
   printf '.deploy/\n' >.gitignore
   cat >BACKLOG.md <<'EOF'
@@ -213,6 +236,24 @@ check_stop() {
   fi
 }
 
+for mode in isolation-unset isolation-unknown no-docker-marker docker-root docker-capabilities docker-privilege-gain docker-no-seccomp; do
+  setup "$mode"
+  run
+  case $mode in
+    isolation-*) check_stop 'set AUTOLOOP_CODEX_ISOLATION=docker' ;;
+    no-docker-marker) check_stop 'Docker container marker /.dockerenv is missing' ;;
+    *) check_stop 'Docker isolation check requires non-root' ;;
+  esac
+  [ ! -e "$CASE/codex-operations" ] && [ ! -e "$CASE/verifies" ]
+  [ "$(git rev-parse HEAD)" = "$original" ]
+done
+
+setup isolation-lost-after-login
+run
+check_stop 'the cycle reported an error'
+[ "$(cat "$CASE/codex-operations")" = "$(printf 'mcp\nmcp\nlogin')" ]
+[ "$(git rev-parse HEAD)" = "$original" ]
+
 for mode in ready state legacy-acceptance-file; do
   setup "$mode"
   (
@@ -268,6 +309,11 @@ for mode in active-rules active-mcp; do
   run
   check_stop 'Codex preflight failed'
   [ ! -e "$CASE/calls" ] && [ "$(git rev-parse HEAD)" = "$original" ]
+  if [ "$mode" = active-mcp ]; then
+    [ "$(cat "$CASE/codex-operations")" = mcp ]
+  else
+    [ ! -e "$CASE/codex-operations" ]
+  fi
 done
 
 setup baseline-broken

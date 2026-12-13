@@ -6,7 +6,7 @@ Codex edits and tests one item in a fresh `codex exec` session. The development 
 
 ## V1 isolation boundary
 
-V1 relies on a dedicated Docker development container. The cycle uses `codex exec --dangerously-bypass-approvals-and-sandbox` to disable Codex's inner sandbox and approval prompts. The project's verification script runs in the same development container. Use Docker's default seccomp profile, a non-root UID, `cap_drop: [ALL]`, `no-new-privileges`, and host SELinux in Enforcing mode with Docker SELinux labeling. Mount only a dedicated workspace and a dedicated Codex state directory from the host. Keep the Docker socket, host home, SSH keys and agent, GitHub and cloud credentials, and production files outside the container. Run the Codex cycle only inside the development container. [Codex CLI options](https://learn.chatgpt.com/docs/developer-commands?surface=cli) · [Docker seccomp](https://docs.docker.com/engine/security/seccomp/) · [Docker SELinux mount labels](https://docs.docker.com/engine/storage/bind-mounts/#configure-the-selinux-label)
+V1 relies on a dedicated Docker development container. Select this mode explicitly with `export AUTOLOOP_CODEX_ISOLATION=docker` in `.autoloop/config`. If the setting is absent or unrecognized, or an isolation check fails, the runner stops before launching a Codex session. The cycle uses `codex exec --dangerously-bypass-approvals-and-sandbox` to disable Codex's inner sandbox and approval prompts. The project's verification script runs in the same development container. Use Docker's default seccomp profile, a non-root UID, `cap_drop: [ALL]`, `no-new-privileges`, and host SELinux in Enforcing mode with Docker SELinux labeling. Mount only a dedicated workspace and a dedicated Codex state directory from the host. Keep the Docker socket, host home, SSH keys and agent, GitHub and cloud credentials, and production files outside the container. Run the Codex cycle only inside the development container. [Codex CLI options](https://learn.chatgpt.com/docs/developer-commands?surface=cli) · [Docker seccomp](https://docs.docker.com/engine/security/seccomp/) · [Docker SELinux mount labels](https://docs.docker.com/engine/storage/bind-mounts/#configure-the-selinux-label)
 
 The inner sandbox design restricted tools and test code to selected workspace paths, hid auth state and deployment files, and restricted network access. In V1, Codex and tests run under the same UID as the loop and can read or change ChatGPT credentials in `CODEX_HOME`, `.git`, verification and control files, and `.deploy/`. They can also contact any destination reachable from the container. Residual risks include leaking credentials or source, tampering with verification, and forging a deploy request or result. File hashes, locking, secret scans and SHA checks catch operational errors and some changes. The shared UID can bypass those checks. The host's existing policy and pre-deploy checks still apply to forged requests. Use dedicated trial credentials and a disposable clone for validation. See the [V3 design notes](codex-v3.md) for deferred designs.
 
@@ -178,7 +178,7 @@ grep -qx 'codex-cli 0.177.4' "$EVIDENCE/codex-version.txt"
 
 ### Check Docker isolation and CLI settings before signing in
 
-Check Docker SELinux support, the container labels, the default seccomp profile and its active filter, the capability sets and `no-new-privileges`. The runner's `--preflight` checks CLI and timeout supervisor prerequisites, MCP configuration and local execution rules. If any check fails, stop before login and inspect the private `preflight.log`. Inspect ownership and labels on the dedicated mounts while keeping Docker and host protections in force.
+Check Docker SELinux support, the container labels, the default seccomp profile and its active filter, the capability sets and `no-new-privileges`. The runner's `--preflight` checks the explicit mode, the Docker `/.dockerenv` marker, and the process UID, capabilities, `no-new-privileges` and seccomp filter before checking CLI and timeout supervisor prerequisites, MCP configuration and local execution rules. The host commands verify the default seccomp profile and SELinux Enforcing. If any check fails, stop before login and inspect the private `preflight.log`. Inspect ownership and labels on the dedicated mounts while keeping Docker and host protections in force.
 
 ```sh
 {
@@ -192,13 +192,8 @@ Check Docker SELinux support, the container labels, the default seccomp profile 
   test -n "$(docker inspect --format '{{.ProcessLabel}}' "$cid")"
   test -n "$(docker inspect --format '{{.MountLabel}}' "$cid")"
   dc exec -T codex-dev sh -ec '
-    test "$(id -u)" -ne 0
-    grep -E "^(Cap(Prm|Eff|Bnd)|NoNewPrivs|Seccomp):" /proc/self/status
-    for field in CapPrm CapEff CapBnd; do
-      grep -Eq "^${field}:[[:space:]]+0+$" /proc/self/status
-    done
-    grep -Eq "^NoNewPrivs:[[:space:]]+1$" /proc/self/status
-    grep -Eq "^Seccomp:[[:space:]]+2$" /proc/self/status
+    grep -E "^(Uid|Cap(Prm|Eff|Bnd)|NoNewPrivs|Seccomp):" /proc/self/status
+    . ./.autoloop/config
     sh .autoloop/codex-cycle.sh --preflight
   '
 } >"$EVIDENCE/preflight.log" 2>&1
