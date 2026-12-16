@@ -6,17 +6,27 @@ Codex edits and tests one item in a fresh `codex exec` session. The development 
 
 ## V1 isolation boundary
 
-V1 relies on a dedicated Docker development container. Select this mode explicitly with `export AUTOLOOP_CODEX_ISOLATION=docker` in `.autoloop/config`. If the setting is absent or unrecognized, or an isolation check fails, the runner stops before launching a Codex session. The cycle uses `codex exec --dangerously-bypass-approvals-and-sandbox` to disable Codex's inner sandbox and approval prompts. The project's verification script runs in the same development container. Use Docker's default seccomp profile, a non-root UID, `cap_drop: [ALL]`, `no-new-privileges`, and host SELinux in Enforcing mode with Docker SELinux labeling. Mount only a dedicated workspace and a dedicated Codex state directory from the host. Keep the Docker socket, host home, SSH keys and agent, GitHub and cloud credentials, and production files outside the container. Run the Codex cycle only inside the development container. [Codex CLI options](https://learn.chatgpt.com/docs/developer-commands?surface=cli) · [Docker seccomp](https://docs.docker.com/engine/security/seccomp/) · [Docker SELinux mount labels](https://docs.docker.com/engine/storage/bind-mounts/#configure-the-selinux-label)
+The dedicated Docker development container is V1's only execution isolation boundary. Select this mode explicitly with `export AUTOLOOP_CODEX_ISOLATION=docker` in `.autoloop/config`. If the setting is absent or unrecognized, or an isolation check fails, the runner stops before launching a Codex session. The cycle uses `codex exec --dangerously-bypass-approvals-and-sandbox` to disable Codex's inner sandbox and approval prompts. The project's verification script runs in the same development container. Use Docker's default seccomp profile, a non-root UID, `cap_drop: [ALL]`, and `no-new-privileges`. Mount only a dedicated workspace and a dedicated Codex state directory from the host. Keep the Docker socket, host home, SSH keys and agent, GitHub and cloud credentials, and production files outside the container. Run the Codex cycle only inside the development container. [Codex CLI options](https://learn.chatgpt.com/docs/developer-commands?surface=cli) · [Docker seccomp](https://docs.docker.com/engine/security/seccomp/) · [Docker SELinux mount labels](https://docs.docker.com/engine/storage/bind-mounts/#configure-the-selinux-label)
 
-The inner sandbox design restricted tools and test code to selected workspace paths, hid auth state and deployment files, and restricted network access. In V1, Codex and tests run under the same UID as the loop and can read or change ChatGPT credentials in `CODEX_HOME`, `.git`, verification and control files, and `.deploy/`. They can also contact any destination reachable from the container. Residual risks include leaking credentials or source, tampering with verification, and forging a deploy request or result. File hashes, locking, secret scans and SHA checks catch operational errors and some changes. The shared UID can bypass those checks. The host's existing policy and pre-deploy checks still apply to forged requests. Use dedicated trial credentials and a disposable clone for validation. See the [V3 design notes](codex-v3.md) for deferred designs.
+Codex and tests run under the same UID as the loop and can read or change ChatGPT credentials in `CODEX_HOME`, `.git`, verification and control files, and `.deploy/`. They can also contact any destination reachable from the container. Residual risks include leaking credentials or source, tampering with verification, and forging a deploy request or result. File hashes, locking, secret scans and SHA checks catch operational errors and some changes. The shared UID can bypass those checks. Docker's SELinux integration confines the container at the host boundary. Processes sharing a UID inside it can still access the same files. The host's existing policy and pre-deploy checks still apply to forged requests. Use dedicated trial credentials and a disposable clone for validation. See the [V3 design notes](codex-v3.md) for deferred designs.
 
 ## V1 single-cycle result on the trial host
 
 **Passed.** Codex implemented the selected item and the tests passed. The controller created two commits, one for the implementation and one marking the item complete in `BACKLOG.md`, and fast-forwarded the trial branch. The SHA in `.deploy/cycle.json` and `.deploy/request` matched the branch HEAD. After app-server initialized the bundled skills, their hashes matched before and after the cycle, with the watched-file guard enabled. The recorded pass covers the flow through deploy request creation.
 
+## V1 validation on Oracle Linux 9.9 (ARM64)
+
+The trial host ran Docker Engine 29.10.2, Docker Compose 5.8.1 and Codex CLI 0.177.4. Docker's daemon configuration included `"selinux-enabled": true`. With SELinux Enforcing, the running container used `container_t`, and both dedicated bind sources used `container_file_t` with the same MCS categories as the process. In this version combination, Compose resolved the long-form `bind.selinux: Z` setting but the Engine received mounts without the relabel option. The short-form `:Z` mounts in Phase 1 reached the Engine and relabeled the dedicated directories successfully.
+
+- **Isolation gate.** A host launch, a missing opt-in, root UID, a nonzero capability bound, disabled `no-new-privileges`, and disabled seccomp each stopped with exit 1. The correctly isolated container was accepted. The rejection cases made no model calls.
+- **Three consecutive cycles.** Authenticated Codex completed three items and produced six linear commits. Tests passed at each cycle SHA. The reports, requests, simulated results and Git history agreed. The bundled skills and watched-file hashes matched their baselines, the worktree was clean, and the loop reached `MAX_CYCLES=3` and exited 0.
+- **Actual deployment.** The first attempt built an image with root-owned mode `0700` directories above Node.js. UID 1000 could not reach the executable. The existing host script returned `fail` and the loop stopped with exit 1. For the retry, the trial image used traversable directories, read-only app files and an executable Node.js. After an image startup and health check, a fresh trial passed dry-run and used the unchanged host script to push only to a local bare repository, build, start, and check the release. The live app returned `Trail map online`. The report, request, local bare branch, deployment checkout, image revision and success result agreed on the deployed trial commit. The loop accepted the result and exited 0. Host Git was restricted to the `file` protocol throughout the trial.
+
 ## Phase 1 · Build and check the isolated trial container
 
-Use the Docker Engine and the Docker Compose plugin (`docker compose`) on the isolated ARM64 trial host. Run these blocks in order in the same Bash session. Stop on an unexpected nonzero exit. Use a new trial directory and Compose project. The example assigns one CPU, 2 GiB of memory and 256 processes to the trial service. Before building, check available memory, free space on the workspace and Docker data filesystems, and the existing workload. Defer the build if it would contend with production or the Claude Code loop. Avoid global pruning, daemon restarts and changes to other services. [Docker on Oracle Linux](https://docs.docker.com/engine/install/oraclelinux/) · [Compose service settings](https://docs.docker.com/reference/compose-file/services/)
+Use the Docker Engine and the Docker Compose plugin (`docker compose`) on the isolated ARM64 trial host. Run these blocks in order in the same Bash session. Stop on an unexpected nonzero exit. Use a new trial directory and Compose project. The example assigns one CPU, 2 GiB of memory and 256 processes to the trial service. Before building, check available memory, free space on the workspace and Docker data filesystems, and the existing workload. Defer the build if it would contend with production or the Claude Code loop. Avoid global pruning, daemon restarts and changes to other services during the trial.
+
+The SELinux checks in Phase 1 apply to this Oracle Linux/RHEL-family trial. The V1 runtime gate checks the Docker opt-in, container marker, UID, capability sets, `no-new-privileges` and seccomp. Ubuntu, Debian, AppArmor environments and Docker Desktop remain unverified. On the Oracle Linux/RHEL trial host, have the host operator preserve the existing daemon configuration, set `"selinux-enabled": true` in `/etc/docker/daemon.json`, and validate the file with `dockerd --validate --config-file=/etc/docker/daemon.json` before a planned service restart. Use the short-form `:Z` only on the two dedicated bind sources. [Docker on Oracle Linux](https://docs.docker.com/engine/install/oraclelinux/) · [Compose service settings](https://docs.docker.com/reference/compose-file/services/)
 
 ```sh
 set -euo pipefail
@@ -182,7 +192,7 @@ grep -qx 'codex-cli 0.177.4' "$EVIDENCE/codex-version.txt"
 
 ### Check Docker isolation and CLI settings before signing in
 
-Check Docker SELinux support, the container labels, the default seccomp profile and its active filter, the capability sets and `no-new-privileges`. The runner's `--preflight` checks the explicit mode, the Docker `/.dockerenv` marker, and the process UID, capabilities, `no-new-privileges` and seccomp filter before checking CLI and timeout supervisor prerequisites, MCP configuration and local execution rules. The host commands verify the default seccomp profile and SELinux Enforcing. If any check fails, stop before login and inspect the private `preflight.log`. Inspect ownership and labels on the dedicated mounts while keeping Docker and host protections in force.
+Check Docker SELinux support, the container labels, the default seccomp profile and its active filter, the capability sets and `no-new-privileges`. The runner's `--preflight` checks the explicit mode, the Docker `/.dockerenv` marker, and the process UID, capabilities, `no-new-privileges` and seccomp filter before checking CLI and timeout supervisor prerequisites, MCP configuration and local execution rules. The host commands verify the default seccomp profile and SELinux Enforcing. Use authorized host access to read the effective process label from `/proc` if needed. Verify the process label and both bind sources before signing in. If any check fails, stop before login and inspect the private `preflight.log`. Inspect ownership and labels on the dedicated mounts while keeping Docker and host protections in force.
 
 ```sh
 {
@@ -193,8 +203,20 @@ Check Docker SELinux support, the container labels, the default seccomp profile 
     index("name=selinux") != null and index("name=seccomp,profile=builtin") != null'
   docker inspect --format '{{json .HostConfig.SecurityOpt}}' "$cid" |
     jq -e '. == ["no-new-privileges:true"]'
-  test -n "$(docker inspect --format '{{.ProcessLabel}}' "$cid")"
-  test -n "$(docker inspect --format '{{.MountLabel}}' "$cid")"
+  process_label=$(docker inspect --format '{{.ProcessLabel}}' "$cid")
+  mount_label=$(docker inspect --format '{{.MountLabel}}' "$cid")
+  [[ "$process_label" == *:container_t:s0:c*,c* ]]
+  mcs=${process_label#*:container_t:}
+  [[ "$mount_label" == *":container_file_t:$mcs" ]]
+  pid=$(docker inspect --format '{{.State.Pid}}' "$cid")
+  live_label=$(tr -d '\000' <"/proc/$pid/attr/current")
+  test "$live_label" = "$process_label"
+  printf 'process=%s\nmount=%s\n' "$live_label" "$mount_label"
+  for directory in "$APP_WORKSPACE" "$CODEX_STATE"; do
+    bind_label=$(stat -c %C -- "$directory")
+    [[ "$bind_label" == *":container_file_t:$mcs" ]]
+    printf '%s %s\n' "$bind_label" "$directory"
+  done
   dc exec -T codex-dev sh -ec '
     grep -E "^(Uid|Cap(Prm|Eff|Bnd)|NoNewPrivs|Seccomp):" /proc/self/status
     . ./.autoloop/config
@@ -548,4 +570,4 @@ After reviewing the evidence and confirming the trial containers are gone, expli
 - For unattended operation, run the loop inside tmux and append its output to a private log. `Ctrl-b d` detaches. `dc stop codex-dev` stops the isolated trial service. For live systems, disable the host watcher and timer before responding to pending deployment requests. Check for a running host deployment. Use the app's previous known-good image for immediate rollback and a reviewed revert for a durable rollback. The sample deploy command attempts to restore the previous image; investigate any failure to recover.
 - To switch agents, stop the loop, review the request, and use the Claude development image, separate state, [Claude skill](../examples/claude-code/autocycle.md) and [Claude config](../container/config.example). Both variants use `AUTOLOOP_CYCLE_CMD`. To return to Codex, install the current Codex scripts and templates together, then run preflight and bundled-skill initialization before one trial cycle.
 
-`make test` runs stubs and local Git fixtures. `make lint` runs ShellCheck. `sh tests/test-codex-offline.sh` uses the installed Codex CLI and gitleaks with synthetic credentials and without model invocation. The three-cycle trial, validation on other hosts and the soak remain pending.
+`make test` runs stubs and local Git fixtures. `make lint` runs ShellCheck. `sh tests/test-codex-offline.sh` uses the installed Codex CLI and gitleaks with synthetic credentials and without model invocation. Other host environments and longer-duration tests remain unverified.

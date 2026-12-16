@@ -6,17 +6,27 @@ Codex はサイクルごとに新しい `codex exec` セッションで1項目�
 
 ## V1 の隔離境界
 
-V1 の隔離境界は専用の Docker 開発コンテナです。`.autoloop/config` の `export AUTOLOOP_CODEX_ISOLATION=docker` で、この方式を明示的に選びます。設定が未指定、不明な値、または隔離検査に失敗した場合は、Codex を起動せず停止します。サイクルは `codex exec --dangerously-bypass-approvals-and-sandbox` を使い、Codex 内部のサンドボックスと承認プロンプトを無効にします。通常の検証スクリプトも同じ開発コンテナで実行します。Docker 標準 seccomp、非 root、`cap_drop: [ALL]`、`no-new-privileges`、ホストの SELinux Enforcing と Docker の SELinux ラベルを使います。開発コンテナには専用ワークスペースと専用 Codex 状態ディレクトリだけをホストからマウントします。Docker ソケット、ホストのホーム、SSH キーやエージェント、GitHub・クラウド認証情報、本番ファイルはコンテナ外に置きます。ホスト上で Codex サイクルを直接実行しないでください。[Codex CLI の実行オプション](https://learn.chatgpt.com/docs/developer-commands?surface=cli) · [Docker seccomp](https://docs.docker.com/engine/security/seccomp/) · [Docker の SELinux マウントラベル](https://docs.docker.com/engine/storage/bind-mounts/#configure-the-selinux-label)
+V1 の実行隔離境界は専用の Docker 開発コンテナだけです。`.autoloop/config` の `export AUTOLOOP_CODEX_ISOLATION=docker` で、この方式を明示的に選びます。設定が未指定、不明な値、または隔離検査に失敗した場合は、Codex を起動せず停止します。サイクルは `codex exec --dangerously-bypass-approvals-and-sandbox` を使い、Codex 内部のサンドボックスと承認プロンプトを無効にします。通常の検証スクリプトも同じ開発コンテナで実行します。Docker 標準 seccomp、非 root、`cap_drop: [ALL]`、`no-new-privileges` を使います。開発コンテナには専用ワークスペースと専用 Codex 状態ディレクトリだけをホストからマウントします。Docker ソケット、ホストのホーム、SSH キーやエージェント、GitHub・クラウド認証情報、本番ファイルはコンテナ外に置きます。ホスト上で Codex サイクルを直接実行しないでください。[Codex CLI の実行オプション](https://learn.chatgpt.com/docs/developer-commands?surface=cli) · [Docker seccomp](https://docs.docker.com/engine/security/seccomp/) · [Docker の SELinux マウントラベル](https://docs.docker.com/engine/storage/bind-mounts/#configure-the-selinux-label)
 
-内部サンドボックスを使う設計では、エージェントと検証コードをワークスペース内の許可パスに絞り、認証状態とデプロイ用ファイルを隠し、通信を制限する想定でした。V1 では同じ UID で動く Codex とテストコードが `CODEX_HOME` の ChatGPT 認証情報、`.git`、検証・制御ファイル、`.deploy/` を読み書きできます。コンテナから到達可能な宛先への通信も可能です。認証情報やソースの流出、検証結果の改変、デプロイ要求・応答の偽造が残存リスクです。監視ファイルのハッシュ、ロック、秘密検査、SHA 照合は通常の運用ミスや一部の変更を検出するための仕組みで、同じ UID に対するアクセス制御にはなりません。偽造リクエストにもホスト側の既存ポリシーとデプロイ前の検証が適用されます。専用の試験用アカウントと使い捨てクローンで検証してください。将来の設計は [V3 設計メモ](codex-v3.md) に記録しています。
+V1 では同じ UID で動く Codex とテストコードが `CODEX_HOME` の ChatGPT 認証情報、`.git`、検証・制御ファイル、`.deploy/` を読み書きできます。コンテナから到達可能な宛先への通信も可能です。認証情報やソースの流出、検証結果の改変、デプロイ要求・応答の偽造が残存リスクです。監視ファイルのハッシュ、ロック、秘密検査、SHA 照合は通常の運用ミスや一部の変更を検出するための仕組みで、同じ UID に対するアクセス制御にはなりません。Docker の SELinux 連携はホストとの隔離に作用します。コンテナ内の同一 UID からは、引き続き同じファイルにアクセスできます。偽造リクエストにもホスト側の既存ポリシーとデプロイ前の検証が適用されます。専用の試験用アカウントと使い捨てクローンで検証してください。将来の設計は [V3 設計メモ](codex-v3.md) に記録しています。
 
 ## 試験ホスト での V1 単一サイクル検証結果
 
 **完全合格。** 選択した項目の実装とテストが通り、制御スクリプトが実装と `BACKLOG.md` の完了更新をそれぞれコミットした。試験ブランチは fast-forward し、`.deploy/cycle.json`、`.deploy/request`、ブランチ先端の SHA が一致した。app-server で標準スキルを事前初期化した後、改変監視を有効にしたままサイクルを完了し、標準スキルのハッシュが前後で一致した。今回の合格範囲はデプロイ要求の生成まで。
 
+## Oracle Linux 9.9（ARM64）での V1 検証結果
+
+試験ホストでは Docker Engine 29.10.2、Docker Compose 5.8.1、Codex CLI 0.177.4 を使用した。Docker デーモンに `"selinux-enabled": true` を設定し、SELinux Enforcing の下で、実プロセスが `container_t`、専用バインド元が `container_file_t` となり、両者の MCS カテゴリが一致した。このバージョンの組み合わせでは、Compose が長形式の `bind.selinux: Z` を解決しても Engine のマウント設定に再ラベルの指定が渡らなかった。Phase 1 で使う短形式 `:Z` は Engine に渡り、専用ディレクトリの再ラベル付与に成功した。
+
+- **起動時の隔離検査。** コンテナ外、Docker の明示指定なし、root、capability の上限が非ゼロ、`no-new-privileges` 無効、seccomp 無効はそれぞれ終了コード 1 で停止した。隔離条件を満たすコンテナでは起動を許可した。拒否試験でモデルは呼び出していない。
+- **3サイクル連続運転。** 認証済み Codex が3件を完了し、直線履歴に6コミットを生成した。各サイクルの SHAでテストが通り、レポート、要求、模擬応答、Git 履歴が一致した。標準スキルと監視対象のハッシュは基準値と一致し、作業ツリーはクリーンだった。ループは `MAX_CYCLES=3` に到達し、終了コード 0 で停止した。
+- **実際の自動デプロイ。** 初回は試験イメージ内で Node.js の上位ディレクトリが root 所有の `0700` となり、UID 1000 が実行ファイルに到達できなかった。既存のホストスクリプトは `fail` を返し、ループは終了コード 1 で停止した。再試験では試験イメージに必要なディレクトリの通過権限、アプリの読み取り権限、Node.js の実行権限を付与した。イメージの起動とヘルスチェックを事前確認し、新規環境で dry-run に続いて既存のホストスクリプトを実行した。ローカル bare に限定した push、ビルド、起動、ヘルスチェックが成功し、HTTP 応答で `Trail map online` を確認した。レポート、要求、ローカル bare、デプロイ先、イメージのリビジョン、成功結果の SHA はすべて一致した。ループは成功結果を受け取り、終了コード 0 で停止した。ホスト Git は試験を通して `file` プロトコルに限定した。
+
 ## Phase 1 · OCI Ampere 上で隔離した試験環境を構築する
 
-隔離試験用の ARM64 ホストにある Docker Engine と Compose プラグイン（`docker compose`） を使う。以下は同じ Bash セッションで順に実行し、想定外の非ゼロ終了があれば停止する。新規ディレクトリと固有の Compose プロジェクトを使う。例では開発サービスを CPU 1 コア相当、メモリ 2 GiB、256 プロセスに制限する。ビルド前に空きメモリ、作業領域と Docker データ領域の空き容量、既存負荷を確認する。本番や Claude Code のループに影響する場合はビルドを見送る。全体の prune、デーモン再起動、別サービスの変更は行わない。[Oracle Linux 向け Docker](https://docs.docker.com/engine/install/oraclelinux/) · [Compose のサービス設定](https://docs.docker.com/reference/compose-file/services/)
+隔離試験用の ARM64 ホストにある Docker Engine と Compose プラグイン（`docker compose`） を使う。以下は同じ Bash セッションで順に実行し、想定外の非ゼロ終了があれば停止する。新規ディレクトリと固有の Compose プロジェクトを使う。例では開発サービスを CPU 1 コア相当、メモリ 2 GiB、256 プロセスに制限する。ビルド前に空きメモリ、作業領域と Docker データ領域の空き容量、既存負荷を確認する。本番や Claude Code のループに影響する場合はビルドを見送る。試験中は全体の prune、デーモン再起動、別サービスの変更を避ける。
+
+ここでの SELinux 検査は Oracle Linux／RHEL 系の実機試験条件です。V1 の実行時検査は Docker の明示指定、コンテナマーカー、UID、capability、`no-new-privileges`、seccomp を確認します。Ubuntu、Debian、AppArmor 環境、Docker Desktop は未検証です。Oracle Linux／RHEL 系の試験ホストでは、ホスト管理者が既存のデーモン設定を保持したうえで、`/etc/docker/daemon.json` に `"selinux-enabled": true` を設定します。計画した再起動の前に `dockerd --validate --config-file=/etc/docker/daemon.json` で検証してください。短形式 `:Z` の対象は2つの専用バインド元に限定します。[Oracle Linux 向け Docker](https://docs.docker.com/engine/install/oraclelinux/) · [Compose のサービス設定](https://docs.docker.com/reference/compose-file/services/)
 
 ```sh
 set -euo pipefail
@@ -182,7 +192,7 @@ grep -qx 'codex-cli 0.177.4' "$EVIDENCE/codex-version.txt"
 
 ### ログイン前に Docker の隔離と CLI 設定を確認する
 
-Docker の SELinux サポートとコンテナのラベル、標準 seccomp の有効状態、実効 capability、`no-new-privileges` を確認する。`--preflight` はモードの明示指定、Docker の `/.dockerenv` マーカー、プロセスの UID・capability・`no-new-privileges`・seccomp フィルターを確認してから、CLI とタイムアウト監視の前提、MCP と実行ルールを検査する。標準 seccomp プロファイルの指定と SELinux Enforcing はホスト側のコマンドで確認する。確認が失敗したらログイン前に停止し、非公開の `preflight.log` を確認する。所有権・ラベルの確認は試験専用のマウントで行い、Docker やホストの保護設定を緩めない。
+Docker の SELinux サポートとコンテナのラベル、標準 seccomp の有効状態、実効 capability、`no-new-privileges` を確認する。`--preflight` はモードの明示指定、Docker の `/.dockerenv` マーカー、プロセスの UID・capability・`no-new-privileges`・seccomp フィルターを確認してから、CLI とタイムアウト監視の前提、MCP と実行ルールを検査する。標準 seccomp プロファイルの指定と SELinux Enforcing はホスト側のコマンドで確認する。必要に応じて承認済みのホスト権限で `/proc` を読み、実プロセスと両方のバインド元のラベルをログイン前に照合する。確認が失敗したらログイン前に停止し、非公開の `preflight.log` を確認する。所有権・ラベルの確認は試験専用のマウントで行い、Docker やホストの保護設定を緩めない。
 
 ```sh
 {
@@ -193,8 +203,20 @@ Docker の SELinux サポートとコンテナのラベル、標準 seccomp の�
     index("name=selinux") != null and index("name=seccomp,profile=builtin") != null'
   docker inspect --format '{{json .HostConfig.SecurityOpt}}' "$cid" |
     jq -e '. == ["no-new-privileges:true"]'
-  test -n "$(docker inspect --format '{{.ProcessLabel}}' "$cid")"
-  test -n "$(docker inspect --format '{{.MountLabel}}' "$cid")"
+  process_label=$(docker inspect --format '{{.ProcessLabel}}' "$cid")
+  mount_label=$(docker inspect --format '{{.MountLabel}}' "$cid")
+  [[ "$process_label" == *:container_t:s0:c*,c* ]]
+  mcs=${process_label#*:container_t:}
+  [[ "$mount_label" == *":container_file_t:$mcs" ]]
+  pid=$(docker inspect --format '{{.State.Pid}}' "$cid")
+  live_label=$(tr -d '\000' <"/proc/$pid/attr/current")
+  test "$live_label" = "$process_label"
+  printf 'process=%s\nmount=%s\n' "$live_label" "$mount_label"
+  for directory in "$APP_WORKSPACE" "$CODEX_STATE"; do
+    bind_label=$(stat -c %C -- "$directory")
+    [[ "$bind_label" == *":container_file_t:$mcs" ]]
+    printf '%s %s\n' "$bind_label" "$directory"
+  done
   dc exec -T codex-dev sh -ec '
     grep -E "^(Uid|Cap(Prm|Eff|Bnd)|NoNewPrivs|Seccomp):" /proc/self/status
     . ./.autoloop/config
@@ -548,4 +570,4 @@ test -z "$(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT")"
 - 無人運転では tmux 内で起動し、非公開ログに追記する。`Ctrl-b d` で離脱できる。`dc stop codex-dev` は隔離した試験サービスを停止する。運用環境で未処理のデプロイ要求を扱うときは、先にホスト監視とタイマーを停止し、起動済みのデプロイを確認する。即時復旧はアプリの既知の正常イメージを使い、恒久対応はレビュー済みの revert を使う。デプロイ例は旧イメージへの復旧を試みるため、復旧失敗は別途調査する。
 - Claude Code に切り替える場合はループを停止し、要求を確認して、Claude 用イメージと別の状態ディレクトリ、[Claude のスキル](../examples/claude-code/autocycle.md)と[設定](../container/config.example)を使う。どちらも `AUTOLOOP_CYCLE_CMD` で切り替える。Codex に戻す場合は現行のスクリプト・設定をまとめて入れ替え、事前検査と標準スキルの初期化を済ませてから単一サイクルを行う。
 
-`make test` はスタブとローカル Git フィクスチャを使用する。`make lint` は ShellCheck を実行する。`sh tests/test-codex-offline.sh` はインストール済みの Codex CLI と gitleaks を使い、合成の認証情報でモデルを呼び出さずに検証する。上記の単一サイクルの合格記録に続く3サイクル試験、他ホストでの検証、長時間運転は別途実施する。
+`make test` はスタブとローカル Git フィクスチャを使用する。`make lint` は ShellCheck を実行する。`sh tests/test-codex-offline.sh` はインストール済みの Codex CLI と gitleaks を使い、合成の認証情報でモデルを呼び出さずに検証する。他のホスト環境と長時間運転は未検証です。
