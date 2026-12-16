@@ -10,9 +10,13 @@ V1 の隔離境界は専用の Docker 開発コンテナです。`.autoloop/conf
 
 内部サンドボックスを使う設計では、エージェントと検証コードをワークスペース内の許可パスに絞り、認証状態とデプロイ用ファイルを隠し、通信を制限する想定でした。V1 では同じ UID で動く Codex とテストコードが `CODEX_HOME` の ChatGPT 認証情報、`.git`、検証・制御ファイル、`.deploy/` を読み書きできます。コンテナから到達可能な宛先への通信も可能です。認証情報やソースの流出、検証結果の改変、デプロイ要求・応答の偽造が残存リスクです。監視ファイルのハッシュ、ロック、秘密検査、SHA 照合は通常の運用ミスや一部の変更を検出するための仕組みで、同じ UID に対するアクセス制御にはなりません。偽造リクエストにもホスト側の既存ポリシーとデプロイ前の検証が適用されます。専用の試験用アカウントと使い捨てクローンで検証してください。将来の設計は [V3 設計メモ](codex-v3.md) に記録しています。
 
+## 試験ホスト での V1 単一サイクル検証結果
+
+**完全合格。** 選択した項目の実装とテストが通り、制御スクリプトが実装と `BACKLOG.md` の完了更新をそれぞれコミットした。試験ブランチは fast-forward し、`.deploy/cycle.json`、`.deploy/request`、ブランチ先端の SHA が一致した。app-server で標準スキルを事前初期化した後、改変監視を有効にしたままサイクルを完了し、標準スキルのハッシュが前後で一致した。今回の合格範囲はデプロイ要求の生成まで。
+
 ## Phase 1 · OCI Ampere 上で隔離した試験環境を構築する
 
-試験ホスト に既に導入されている Docker Engine と Docker Compose プラグイン（`docker compose`） を使う。以下は同じ Bash セッションで順に実行し、想定外の非ゼロ終了があれば停止する。新規ディレクトリと固有の Compose プロジェクトを使う。例では開発サービスを CPU 1 コア相当、メモリ 2 GiB、256 プロセスに制限する。ビルド前に空きメモリ、作業領域と Docker データ領域の空き容量、既存負荷を確認する。本番や Claude Code のループに影響する場合はビルドを見送る。全体の prune、デーモン再起動、別サービスの変更は行わない。[Oracle Linux 向け Docker](https://docs.docker.com/engine/install/oraclelinux/) · [Compose のサービス設定](https://docs.docker.com/reference/compose-file/services/)
+隔離試験用の ARM64 ホストにある Docker Engine と Compose プラグイン（`docker compose`） を使う。以下は同じ Bash セッションで順に実行し、想定外の非ゼロ終了があれば停止する。新規ディレクトリと固有の Compose プロジェクトを使う。例では開発サービスを CPU 1 コア相当、メモリ 2 GiB、256 プロセスに制限する。ビルド前に空きメモリ、作業領域と Docker データ領域の空き容量、既存負荷を確認する。本番や Claude Code のループに影響する場合はビルドを見送る。全体の prune、デーモン再起動、別サービスの変更は行わない。[Oracle Linux 向け Docker](https://docs.docker.com/engine/install/oraclelinux/) · [Compose のサービス設定](https://docs.docker.com/reference/compose-file/services/)
 
 ```sh
 set -euo pipefail
@@ -72,7 +76,7 @@ fi
 
 ### 試験アプリと開発イメージを準備する
 
-レビュー済み対象アプリから、ホストの監視対象外に使い捨ての単独クローンを作る。対象アプリの `AGENTS.md` をレビューし、ビルド・テストと履歴の秘密検査を `.autoloop/verify.sh` に設定する。`BACKLOG.md` の `## Next` に無害な項目を1件追加し、セットアップを試験用クローンにコミットする。アプリ固有の依存は開発イメージに組み込む。
+レビュー済み対象アプリから、ホストの監視対象外に使い捨ての単独クローンを作る。対象アプリの `AGENTS.md` をレビューし、ビルド・テストと履歴の秘密検査を `.autoloop/verify.sh` に設定する。`BACKLOG.md` を用意する。単一サイクル試験では `## Next` に無害な項目を1件追加する。3サイクル試験では Phase 3 のブランチとバックログの準備手順に従う。セットアップを試験用クローンにコミットする。アプリ固有の依存は開発イメージに組み込む。
 
 ```sh
 if [ -f "$TRIAL_DIR/source.tar.sha256" ]; then
@@ -207,6 +211,70 @@ dc exec codex-dev sh -c 'umask 077; codex login --device-auth'
 dc exec -T codex-dev codex login status
 ```
 
+### ループ起動前に標準スキルを初期化する
+
+新規の `CODEX_HOME` では、Codex が初回利用時に `skills/.system` を展開することがある。ループは `$CODEX_HOME/skills` 全体を監視し、起動時に基準ハッシュを記録するため、サイクル中に初回展開が起きると改変検知で停止する。事前検査とログインの後、ループと同じコンテナ、作業ディレクトリ、UID、`CODEX_HOME` で標準スキルを初期化する。標準入出力で app-server に `initialize` と `initialized` を送り、`skills/list` を呼び出す。app-server が終了してからループを起動する。`AUTOLOOP_GUARD_CODEX=yes` と監視パスを維持し、新しい試験用状態ディレクトリごとに実施する。スキルの検出や基準ハッシュの取得に失敗したら停止する。[Codex CLI 0.177.4 の app-server プロトコル](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/app-server/README.md)
+
+```sh
+dc exec -T codex-dev timeout --kill-after=5s 60s python3 -I - \
+  >"$EVIDENCE/skills-init.log" 2>&1 <<'PY'
+import json
+import os
+import subprocess
+
+cwd = os.getcwd()
+with subprocess.Popen(
+    ["sh", "-ec", """
+        . ./.autoloop/config
+        CODEX_SOURCE_ONLY=yes
+        . ./.autoloop/codex-cycle.sh
+        codex_cli app-server --listen stdio://
+    """],
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+) as server:
+    def send(method, params, request_id=None):
+        message = {"method": method, "params": params}
+        if request_id is not None:
+            message["id"] = request_id
+        print(json.dumps(message), file=server.stdin, flush=True)
+
+    def response(request_id):
+        for line in server.stdout:
+            message = json.loads(line)
+            if message.get("id") == request_id:
+                if "error" in message or "result" not in message:
+                    raise SystemExit(f"app-server request {request_id} failed")
+                return message["result"]
+        raise SystemExit(f"no response to app-server request {request_id}")
+
+    send("initialize", {"clientInfo": {"name": "autoloop_trial", "version": "1"}}, 1)
+    response(1)
+    send("initialized", {})
+    send("skills/list", {"cwds": [cwd], "forceReload": True}, 2)
+    listing = response(2)
+    if not any(entry["cwd"] == cwd and not entry["errors"] for entry in listing["data"]):
+        raise SystemExit("skill discovery did not succeed for the workspace")
+    server.stdin.close()
+    if server.wait() != 0:
+        raise SystemExit("app-server exited with an error")
+print("Standard skill discovery completed")
+PY
+
+skills_snapshot() {
+  dc exec -T codex-dev sh -ec '
+    CODEX_SOURCE_ONLY=yes
+    . ./.autoloop/codex-cycle.sh
+    root="$CODEX_HOME/skills/.system"
+    test -d "$root"
+    skill=$(find "$root" -type f -name SKILL.md -print -quit)
+    test -n "$skill"
+    manifest=$(codex_policy_path "$root")
+    printf "%s\n" "$manifest" | LC_ALL=C sort | sha256sum
+  '
+}
+skills_snapshot >"$EVIDENCE/skills.before.sha256"
+```
+
 ## Phase 2 · ホストの監視を付けずに1サイクル
 
 ```sh
@@ -232,7 +300,124 @@ dc exec -T codex-dev jq -e --arg sha "$head_sha" '.status == "ready" and .sha ==
 
 **合格**は、選ばれた項目だけが完了し、実装・バックログの両コミットがステージ検査を通り、対象ブランチが fast-forward され、`cycle.json`、`request`、HEAD が同じ SHA を示すこと。ホスト監視がないため、結果待ちタイムアウトによる終了コード 1 は想定内。**停止**は、改変、不正なレポート、検証失敗、SHA 不一致。**復旧**は、feature ブランチ、差分、レポートを確認する。fast-forward 後に失敗した場合は、対象ブランチの変更をレビューまたは取り消してから再開する。未解決の要求は調査のために残る。
 
-## Phase 3 · 5回・10回の連続運転と再起動
+ループ停止後、初期化直後と停止後の標準スキルのハッシュを照合する。スナップショットには Codex の改変監視と同じパス、モード、ファイルハッシュの検査を使う。
+
+```sh
+skills_snapshot >"$EVIDENCE/skills.after.sha256"
+cmp "$EVIDENCE/skills.before.sha256" "$EVIDENCE/skills.after.sha256"
+```
+
+## Phase 3 · 独立した環境で3サイクル連続運転
+
+Phase 1 を、新しい Compose プロジェクト、単独クローン、状態ディレクトリ、デバイスログイン、非公開の証跡ディレクトリでやり直す。レビュー済みの V1 リビジョンを使用し、イメージ ID と CLI のバージョンを記録する。レビュー済みのアプリを起点にし、単一サイクル試験のクローン、その試験で作成したコミット、認証情報、`.deploy/` は元の環境に置く。同じ Docker 隔離検査を実施し、新しいクローンがホストの監視やタイマーの対象外であることを確認する。Git リモートを持たない状態で、下記の模擬応答だけを使う。
+
+Phase 1 の試験アプリ準備時に、ローカルの `codex-v1-trial` ブランチを作成して切り替える。`.autoloop/config` で `AUTOLOOP_BRANCH=codex-v1-trial` を設定し、試験用の `BACKLOG.md` には、`## Next` の下に `- [ ] ` で始まる無害で内容が異なる3件だけを未完了項目として用意する。各項目は独立して検証できる変更にし、セットアップを試験ブランチにコミットする。Phase 1 の事前検査、ログイン、標準スキルの初期化を済ませたら、この3サイクル試験に進む。開始時点のコミットにタグを付ける。
+
+```sh
+dc exec -T codex-dev git tag codex-v1-trial-start
+```
+
+`MAX_CYCLES=3` でループを1回だけ起動する。同じ試験コンテナ内の模擬応答処理は、各 `ready` レポートを保存してから対応する SHA に応答する。最初の2件の要求は、ループが次のサイクルを開始する際に退避する。3件目の要求は、上限で停止した時点で残る。模擬応答処理が書き込むのは試験の証跡と模擬結果ファイルだけ。
+
+```sh
+trial_rc=0
+dc exec -T -e MAX_CYCLES=3 -e RESULT_TIMEOUT=30 -e POLL=1 \
+  codex-dev bash -seuo pipefail >"$EVIDENCE/three-cycles.log" 2>&1 <<'SH' || trial_rc=$?
+umask 077
+branch=codex-v1-trial
+test "$(git branch --show-current)" = "$branch"
+test -z "$(git remote)"
+test -z "$(git status --porcelain)"
+[[ ! -e .deploy && ! -L .deploy ]]
+test "$(grep -c '^- \[ \] ' BACKLOG.md)" -eq 3
+test "$(git rev-parse HEAD)" = "$(git rev-parse refs/tags/codex-v1-trial-start)"
+
+CODEX_SOURCE_ONLY=yes
+. ./.autoloop/codex-cycle.sh
+receive() {
+  for n in 1 2 3; do
+    while [[ ! -e .deploy/request && ! -L .deploy/request ]]; do sleep 1; done
+    [[ -d .deploy && ! -L .deploy && -f .deploy/request && ! -L .deploy/request ]] || return 1
+    sha=$(cat .deploy/request)
+    [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+    codex_request_matches "$sha"
+    test "$(git rev-parse --verify "refs/heads/$branch")" = "$sha"
+    test "$(git symbolic-ref --short HEAD)" = "$branch"
+    result=".deploy/result-$sha"
+    test ! -e "$result" && test ! -L "$result" || return 1
+    jq -e --arg sha "$sha" 'select(.status == "ready" and .sha == $sha) | {status,sha,item}' \
+      .deploy/cycle.json >".deploy/trial-cycle-$n.json"
+    printf 'simulated result %s: %s\n' "$n" "$sha"
+    tmp=$(mktemp .deploy/.trial-result.XXXXXX)
+    printf '{"status":"ok","sha":"%s"}\n' "$sha" >"$tmp"
+    mv -nT -- "$tmp" "$result"
+    test ! -e "$tmp"
+    if [[ "$n" != 3 ]]; then
+      until [[ -f ".deploy/request-$sha" ]]; do sleep 1; done
+    fi
+  done
+}
+
+receive &
+receiver_pid=$!
+trap 'kill "$receiver_pid" 2>/dev/null || true; wait "$receiver_pid" 2>/dev/null || true' EXIT
+timeout --kill-after=20s 55m sh .autoloop/autoloop.sh
+wait "$receiver_pid"
+SH
+printf '%s\n' "$trial_rc" >"$EVIDENCE/three-cycles.exit"
+skills_snapshot >"$EVIDENCE/skills.after.sha256"
+cmp "$EVIDENCE/skills.before.sha256" "$EVIDENCE/skills.after.sha256"
+test "$trial_rc" -eq 0
+grep -Fq 'reached MAX_CYCLES (3)' "$EVIDENCE/three-cycles.log"
+test "$(grep -c 'requested a deploy of ' "$EVIDENCE/three-cycles.log")" -eq 3
+test "$(grep -c 'deploy ok: ' "$EVIDENCE/three-cycles.log")" -eq 3
+```
+
+保存したレポートをコミット履歴と要求・結果ファイルに照合する。各実装コミットが選択項目に対応することを確認し、[検証証跡の保存手順](#検証証跡を保存して試験環境を片付ける)にある伏字付きの履歴検査を実施する。
+
+```sh
+dc exec -T codex-dev bash -seuo pipefail \
+  >"$EVIDENCE/three-cycles-evidence.log" <<'SH'
+branch=codex-v1-trial
+test "$(git branch --show-current)" = "$branch"
+test -z "$(git status --porcelain)"
+base=$(git rev-parse refs/tags/codex-v1-trial-start)
+test "$(git rev-list --count "$base..HEAD")" -eq 6
+test -z "$(git rev-list --merges "$base..HEAD")"
+
+previous=$base
+for n in 1 2 3; do
+  report=".deploy/trial-cycle-$n.json"
+  sha=$(jq -er '.sha' "$report")
+  [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+  test "$(git rev-parse "$sha~2")" = "$previous"
+  test -n "$(git diff-tree --no-commit-id --name-only -r "$sha^")"
+  git diff --quiet "$sha~2" "$sha^" -- BACKLOG.md
+  test "$(git diff-tree --no-commit-id --name-only -r "$sha")" = BACKLOG.md
+  item=$(jq -er '.item | select(startswith("- [ ] "))' "$report")
+  grep -Fxq -- "$item" <(git show "$previous:BACKLOG.md")
+  expected=$(git show "$previous:BACKLOG.md" |
+    ITEM="$item" awk '$0 == ENVIRON["ITEM"] {sub(/\[ \]/, "[x]")} 1')
+  printf '%s\n' "$expected" | cmp -s - <(git show "$sha:BACKLOG.md")
+
+  request=".deploy/request-$sha"
+  if [[ "$n" == 3 ]]; then request=.deploy/request; fi
+  printf '%s\n' "$sha" | cmp -s - "$request"
+  result=".deploy/result-$sha"
+  [[ -f "$result" && ! -L "$result" && "$result" -nt "$request" ]]
+  jq -e --arg sha "$sha" '.status == "ok" and .sha == $sha' "$result" >/dev/null
+  jq -c . "$report"
+  git log -2 --format='%H %P %s' "$sha"
+  git diff --stat "$previous" "$sha"
+  previous=$sha
+done
+test "$previous" = "$(git rev-parse HEAD)"
+SH
+```
+
+**合格条件**は、1回の起動で3サイクルの上限に到達して終了コードが 0 になること、3件とも検証が通ること、毎回実装と BACKLOG 更新の2コミットが fast-forward で取り込まれること、および相異なる3つの SHA がレポート・要求・結果・ブランチ履歴でそれぞれ一致すること。作業ツリーがクリーンで、履歴の秘密検査が通り、標準スキルのハッシュも一致することを確認する。改変検知、タイムアウト、不正または欠落した結果、SHA 不一致、途中停止は不合格とし、ログと未解決の要求・結果を保存する。再試験は新しい隔離環境で始める。
+
+### 以降の試験 · 5回・10回の連続運転と再起動
 
 以下は試験用クローンだけで、別の端末から動かすホスト応答スタブ。ローカル `main` と要求が一致する場合だけ応答し、push やデプロイは行わない。
 
@@ -249,7 +434,7 @@ while sleep 1; do
 done
 ```
 
-5回用と10回用には別の試験用クローンを使うか、前回の結果を確認して要求を手動で退避する。試験項目を必要な件数だけ用意する。
+5回用と10回用には別の試験用クローンを使うか、前回の結果を確認して要求を手動で退避する。試験項目を必要な件数だけ用意し、新しい状態ディレクトリごとにループ起動前に標準スキルを初期化する。
 
 ```sh
 dc exec -T -e MAX_CYCLES=5 codex-dev sh .autoloop/autoloop.sh
@@ -358,9 +543,9 @@ test -z "$(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT")"
 ## 設定、保護機構、停止手順
 
 - `AUTOLOOP_CODEX_TIMEOUT` は正の整数秒で、既定は900秒。GNU `timeout` が TERM を送り、5秒経っても終了しない場合は KILL を送る。Linux の子プロセス回収機構が、別のプロセスグループやセッションに移った子孫も制御シェルの続行前に回収する。Python 3、GNU `timeout`、読み取り可能な Linux procfs が必要。`flock` は検証、Codex 実行、Git 更新、デプロイ結果待ちの全体で `.deploy/.codex-loop.lock` を保持する。ロックファイルの inode は維持する。`MAX_CYCLES`、`RESULT_TIMEOUT`、`POLL` でループを制御する。自動リトライや API キーへの切り替えは行わない。障害時は結果、認証状況、利用枠を確認する。[Linux の子プロセス回収機構](https://man7.org/linux/man-pages/man2/PR_SET_CHILD_SUBREAPER.2const.html)
-- 既存の要求がある場合、再起動したループは事前検証より前に停止する。実行中は自身の要求より新しく、SHA が一致する結果だけを採用する。同じループが次のサイクルに進む場合だけ、成功を確認済みの要求を退避する。エージェント・認証・検証の生出力はループログへ流さない。理由は非公開の端末で `jq -r '.summary' .deploy/cycle.json` で確認し、デプロイの詳細はホストの journal を確認する。運用ログはローテーションする。
+- 既存の要求がある場合、再起動したループは事前検証より前に停止する。実行中は自身の要求より新しく、SHA が一致する結果だけを採用する。同じループが次のサイクルに進む際に成功を確認済みの要求を退避し、上限で停止した場合は最後の要求を残す。エージェント・認証・検証の生出力はループログへ流さない。理由は非公開の端末で `jq -r '.summary' .deploy/cycle.json` で確認し、デプロイの詳細はホストの journal を確認する。運用ログはローテーションする。
 - `.autoloop/verify.sh` でビルド・テストと履歴の秘密検査を実施する。監視パスには検証に使う補助スクリプトも含める。既存のサンドボックス版から移行する場合は、V1 の `.autoloop/config` と `CODEX_HOME/config.toml` に更新し、内部権限プロファイルや `AUTOLOOP_CODEX_ACCEPTANCE*` の設定を取り除く。設定の更新時は同じ試験用状態ディレクトリにある既存の認証キャッシュを保持できる。
 - 無人運転では tmux 内で起動し、非公開ログに追記する。`Ctrl-b d` で離脱できる。`dc stop codex-dev` は隔離した試験サービスを停止する。運用環境で未処理のデプロイ要求を扱うときは、先にホスト監視とタイマーを停止し、起動済みのデプロイを確認する。即時復旧はアプリの既知の正常イメージを使い、恒久対応はレビュー済みの revert を使う。デプロイ例は旧イメージへの復旧を試みるため、復旧失敗は別途調査する。
-- Claude Code に切り替える場合はループを停止し、要求を確認して、Claude 用イメージと別の状態ディレクトリ、[Claude のスキル](../examples/claude-code/autocycle.md)と[設定](../container/config.example)を使う。どちらも `AUTOLOOP_CYCLE_CMD` で切り替える。Codex に戻す場合は現行のスクリプト・設定をまとめて入れ替え、事前検査と単一サイクルから始める。
+- Claude Code に切り替える場合はループを停止し、要求を確認して、Claude 用イメージと別の状態ディレクトリ、[Claude のスキル](../examples/claude-code/autocycle.md)と[設定](../container/config.example)を使う。どちらも `AUTOLOOP_CYCLE_CMD` で切り替える。Codex に戻す場合は現行のスクリプト・設定をまとめて入れ替え、事前検査と標準スキルの初期化を済ませてから単一サイクルを行う。
 
-`make test` はスタブとローカル Git フィクスチャを使用する。`make lint` は ShellCheck を実行する。`sh tests/test-codex-offline.sh` はインストール済みの Codex CLI と gitleaks を使い、合成の認証情報でモデルを呼び出さずに検証する。認証済みサイクル、SELinux Enforcing の 試験ホスト 上での Docker 統合、長時間運転は別途実環境で検証する。
+`make test` はスタブとローカル Git フィクスチャを使用する。`make lint` は ShellCheck を実行する。`sh tests/test-codex-offline.sh` はインストール済みの Codex CLI と gitleaks を使い、合成の認証情報でモデルを呼び出さずに検証する。上記の単一サイクルの合格記録に続く3サイクル試験、他ホストでの検証、長時間運転は別途実施する。

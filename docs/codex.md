@@ -10,9 +10,13 @@ V1 relies on a dedicated Docker development container. Select this mode explicit
 
 The inner sandbox design restricted tools and test code to selected workspace paths, hid auth state and deployment files, and restricted network access. In V1, Codex and tests run under the same UID as the loop and can read or change ChatGPT credentials in `CODEX_HOME`, `.git`, verification and control files, and `.deploy/`. They can also contact any destination reachable from the container. Residual risks include leaking credentials or source, tampering with verification, and forging a deploy request or result. File hashes, locking, secret scans and SHA checks catch operational errors and some changes. The shared UID can bypass those checks. The host's existing policy and pre-deploy checks still apply to forged requests. Use dedicated trial credentials and a disposable clone for validation. See the [V3 design notes](codex-v3.md) for deferred designs.
 
+## V1 single-cycle result on the trial host
+
+**Passed.** Codex implemented the selected item and the tests passed. The controller created two commits, one for the implementation and one marking the item complete in `BACKLOG.md`, and fast-forwarded the trial branch. The SHA in `.deploy/cycle.json` and `.deploy/request` matched the branch HEAD. After app-server initialized the bundled skills, their hashes matched before and after the cycle, with the watched-file guard enabled. The recorded pass covers the flow through deploy request creation.
+
 ## Phase 1 · Build and check the isolated trial container
 
-Use the Docker Engine and the Docker Compose plugin (`docker compose`) already installed on the trial host. Run these blocks in order in the same Bash session. Stop on an unexpected nonzero exit. Use a new trial directory and Compose project. The example assigns one CPU, 2 GiB of memory and 256 processes to the trial service. Before building, check available memory, free space on the workspace and Docker data filesystems, and the existing workload. Defer the build if it would contend with production or the Claude Code loop. Avoid global pruning, daemon restarts and changes to other services. [Docker on Oracle Linux](https://docs.docker.com/engine/install/oraclelinux/) · [Compose service settings](https://docs.docker.com/reference/compose-file/services/)
+Use the Docker Engine and the Docker Compose plugin (`docker compose`) on the isolated ARM64 trial host. Run these blocks in order in the same Bash session. Stop on an unexpected nonzero exit. Use a new trial directory and Compose project. The example assigns one CPU, 2 GiB of memory and 256 processes to the trial service. Before building, check available memory, free space on the workspace and Docker data filesystems, and the existing workload. Defer the build if it would contend with production or the Claude Code loop. Avoid global pruning, daemon restarts and changes to other services. [Docker on Oracle Linux](https://docs.docker.com/engine/install/oraclelinux/) · [Compose service settings](https://docs.docker.com/reference/compose-file/services/)
 
 ```sh
 set -euo pipefail
@@ -72,7 +76,7 @@ Only if the trial host lacks the commit, run this on a machine that has it. Repl
 
 ### Prepare the app and pin the development image
 
-Use a disposable standalone clone of a reviewed app, with no host deployment watcher. Review its `AGENTS.md`, configure the build, tests and history scan in `.autoloop/verify.sh`, and add one harmless task under `## Next` in `BACKLOG.md`. Commit the setup in the trial clone. Install any app dependencies in the image.
+Use a disposable standalone clone of a reviewed app, with no host deployment watcher. Review its `AGENTS.md`, configure the build, tests and history scan in `.autoloop/verify.sh`, and prepare `BACKLOG.md`. For the single-cycle trial, add one harmless task under `## Next`. For the three-cycle trial, use the branch and backlog setup in Phase 3. Commit the setup in the trial clone. Install any app dependencies in the image.
 
 ```sh
 if [ -f "$TRIAL_DIR/source.tar.sha256" ]; then
@@ -207,6 +211,70 @@ dc exec codex-dev sh -c 'umask 077; codex login --device-auth'
 dc exec -T codex-dev codex login status
 ```
 
+### Initialize the bundled skills before starting the loop
+
+On a fresh `CODEX_HOME`, Codex can populate `skills/.system` on first use. The loop watches the entire `$CODEX_HOME/skills` tree and takes its baseline at startup, so first-use writes during the cycle trigger the guard. After preflight and sign-in, initialize the bundled skills in the same container, workspace, UID and `CODEX_HOME` that the loop will use. The stdio app-server handshake sends `initialize` and `initialized` before calling `skills/list`. The process exits before the loop starts. Keep `AUTOLOOP_GUARD_CODEX=yes` and all watched paths in place. Run this step for each new trial state directory. Stop if discovery or the initial hash fails. [Codex CLI 0.177.4 app-server protocol](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/app-server/README.md)
+
+```sh
+dc exec -T codex-dev timeout --kill-after=5s 60s python3 -I - \
+  >"$EVIDENCE/skills-init.log" 2>&1 <<'PY'
+import json
+import os
+import subprocess
+
+cwd = os.getcwd()
+with subprocess.Popen(
+    ["sh", "-ec", """
+        . ./.autoloop/config
+        CODEX_SOURCE_ONLY=yes
+        . ./.autoloop/codex-cycle.sh
+        codex_cli app-server --listen stdio://
+    """],
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+) as server:
+    def send(method, params, request_id=None):
+        message = {"method": method, "params": params}
+        if request_id is not None:
+            message["id"] = request_id
+        print(json.dumps(message), file=server.stdin, flush=True)
+
+    def response(request_id):
+        for line in server.stdout:
+            message = json.loads(line)
+            if message.get("id") == request_id:
+                if "error" in message or "result" not in message:
+                    raise SystemExit(f"app-server request {request_id} failed")
+                return message["result"]
+        raise SystemExit(f"no response to app-server request {request_id}")
+
+    send("initialize", {"clientInfo": {"name": "autoloop_trial", "version": "1"}}, 1)
+    response(1)
+    send("initialized", {})
+    send("skills/list", {"cwds": [cwd], "forceReload": True}, 2)
+    listing = response(2)
+    if not any(entry["cwd"] == cwd and not entry["errors"] for entry in listing["data"]):
+        raise SystemExit("skill discovery did not succeed for the workspace")
+    server.stdin.close()
+    if server.wait() != 0:
+        raise SystemExit("app-server exited with an error")
+print("Standard skill discovery completed")
+PY
+
+skills_snapshot() {
+  dc exec -T codex-dev sh -ec '
+    CODEX_SOURCE_ONLY=yes
+    . ./.autoloop/codex-cycle.sh
+    root="$CODEX_HOME/skills/.system"
+    test -d "$root"
+    skill=$(find "$root" -type f -name SKILL.md -print -quit)
+    test -n "$skill"
+    manifest=$(codex_policy_path "$root")
+    printf "%s\n" "$manifest" | LC_ALL=C sort | sha256sum
+  '
+}
+skills_snapshot >"$EVIDENCE/skills.before.sha256"
+```
+
 ## Phase 2 · One cycle with no host watcher
 
 ```sh
@@ -232,7 +300,124 @@ dc exec -T codex-dev jq -e --arg sha "$head_sha" '.status == "ready" and .sha ==
 
 **Pass** when only the selected item is completed, the implementation and backlog commits pass the staged secret scan, the branch moves by fast-forward, and `cycle.json`, `request` and HEAD agree on the SHA. With a disabled watcher the expected stop is a result timeout and exit 1. **Stop** on a policy change, invalid report, failed test, or SHA mismatch. **Recover** by reviewing the feature branch and report. If final tests failed after the fast-forward, review or revert the changes on the target branch before restarting. The loop preserves requests for the operator to reconcile.
 
-## Phase 3 · Five and ten cycles, then a restart
+After the loop stops, compare the bundled-skill tree with the baseline captured after initialization. The snapshot uses the same path, mode and file hash checks as the Codex guard.
+
+```sh
+skills_snapshot >"$EVIDENCE/skills.after.sha256"
+cmp "$EVIDENCE/skills.before.sha256" "$EVIDENCE/skills.after.sha256"
+```
+
+## Phase 3 · Three consecutive cycles in a fresh trial
+
+Repeat Phase 1 with a new Compose project, standalone clone, state directory, device login and private evidence directory. Use the reviewed V1 revision and record the image ID and CLI version. Start from the reviewed app source and leave the single-cycle clone, its trial commits, credentials and `.deploy/` files in place. Use the same Docker isolation checks and confirm the new clone is outside all host watcher and timer configurations. Keep it remote-free and use only the simulated receiver in the block below.
+
+During Phase 1 app setup, create and check out a local branch named `codex-v1-trial`, set `AUTOLOOP_BRANCH=codex-v1-trial` in `.autoloop/config`, and use a trial `BACKLOG.md` with exactly three distinct pending entries, all harmless and under `## Next`, each starting with `- [ ] `. Give each item an independently verifiable change. Commit the setup on the trial branch. After Phase 1 preflight, login and bundled-skill initialization, proceed directly to this three-cycle run. Tag the starting commit.
+
+```sh
+dc exec -T codex-dev git tag codex-v1-trial-start
+```
+
+Start one loop with `MAX_CYCLES=3`. The simulated receiver runs inside the same trial container and saves each ready report before acknowledging its SHA. The loop archives each of the first two requests as it starts the next cycle. The third request stays in place when the loop reaches its limit. The receiver only writes trial evidence and simulated result files.
+
+```sh
+trial_rc=0
+dc exec -T -e MAX_CYCLES=3 -e RESULT_TIMEOUT=30 -e POLL=1 \
+  codex-dev bash -seuo pipefail >"$EVIDENCE/three-cycles.log" 2>&1 <<'SH' || trial_rc=$?
+umask 077
+branch=codex-v1-trial
+test "$(git branch --show-current)" = "$branch"
+test -z "$(git remote)"
+test -z "$(git status --porcelain)"
+[[ ! -e .deploy && ! -L .deploy ]]
+test "$(grep -c '^- \[ \] ' BACKLOG.md)" -eq 3
+test "$(git rev-parse HEAD)" = "$(git rev-parse refs/tags/codex-v1-trial-start)"
+
+CODEX_SOURCE_ONLY=yes
+. ./.autoloop/codex-cycle.sh
+receive() {
+  for n in 1 2 3; do
+    while [[ ! -e .deploy/request && ! -L .deploy/request ]]; do sleep 1; done
+    [[ -d .deploy && ! -L .deploy && -f .deploy/request && ! -L .deploy/request ]] || return 1
+    sha=$(cat .deploy/request)
+    [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+    codex_request_matches "$sha"
+    test "$(git rev-parse --verify "refs/heads/$branch")" = "$sha"
+    test "$(git symbolic-ref --short HEAD)" = "$branch"
+    result=".deploy/result-$sha"
+    test ! -e "$result" && test ! -L "$result" || return 1
+    jq -e --arg sha "$sha" 'select(.status == "ready" and .sha == $sha) | {status,sha,item}' \
+      .deploy/cycle.json >".deploy/trial-cycle-$n.json"
+    printf 'simulated result %s: %s\n' "$n" "$sha"
+    tmp=$(mktemp .deploy/.trial-result.XXXXXX)
+    printf '{"status":"ok","sha":"%s"}\n' "$sha" >"$tmp"
+    mv -nT -- "$tmp" "$result"
+    test ! -e "$tmp"
+    if [[ "$n" != 3 ]]; then
+      until [[ -f ".deploy/request-$sha" ]]; do sleep 1; done
+    fi
+  done
+}
+
+receive &
+receiver_pid=$!
+trap 'kill "$receiver_pid" 2>/dev/null || true; wait "$receiver_pid" 2>/dev/null || true' EXIT
+timeout --kill-after=20s 55m sh .autoloop/autoloop.sh
+wait "$receiver_pid"
+SH
+printf '%s\n' "$trial_rc" >"$EVIDENCE/three-cycles.exit"
+skills_snapshot >"$EVIDENCE/skills.after.sha256"
+cmp "$EVIDENCE/skills.before.sha256" "$EVIDENCE/skills.after.sha256"
+test "$trial_rc" -eq 0
+grep -Fq 'reached MAX_CYCLES (3)' "$EVIDENCE/three-cycles.log"
+test "$(grep -c 'requested a deploy of ' "$EVIDENCE/three-cycles.log")" -eq 3
+test "$(grep -c 'deploy ok: ' "$EVIDENCE/three-cycles.log")" -eq 3
+```
+
+Check the saved reports against the commit history and handoff files. Also review each implementation commit against its selected item and run the redacted history scan in [Save evidence and retire the trial](#save-evidence-and-retire-the-trial).
+
+```sh
+dc exec -T codex-dev bash -seuo pipefail \
+  >"$EVIDENCE/three-cycles-evidence.log" <<'SH'
+branch=codex-v1-trial
+test "$(git branch --show-current)" = "$branch"
+test -z "$(git status --porcelain)"
+base=$(git rev-parse refs/tags/codex-v1-trial-start)
+test "$(git rev-list --count "$base..HEAD")" -eq 6
+test -z "$(git rev-list --merges "$base..HEAD")"
+
+previous=$base
+for n in 1 2 3; do
+  report=".deploy/trial-cycle-$n.json"
+  sha=$(jq -er '.sha' "$report")
+  [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+  test "$(git rev-parse "$sha~2")" = "$previous"
+  test -n "$(git diff-tree --no-commit-id --name-only -r "$sha^")"
+  git diff --quiet "$sha~2" "$sha^" -- BACKLOG.md
+  test "$(git diff-tree --no-commit-id --name-only -r "$sha")" = BACKLOG.md
+  item=$(jq -er '.item | select(startswith("- [ ] "))' "$report")
+  grep -Fxq -- "$item" <(git show "$previous:BACKLOG.md")
+  expected=$(git show "$previous:BACKLOG.md" |
+    ITEM="$item" awk '$0 == ENVIRON["ITEM"] {sub(/\[ \]/, "[x]")} 1')
+  printf '%s\n' "$expected" | cmp -s - <(git show "$sha:BACKLOG.md")
+
+  request=".deploy/request-$sha"
+  if [[ "$n" == 3 ]]; then request=.deploy/request; fi
+  printf '%s\n' "$sha" | cmp -s - "$request"
+  result=".deploy/result-$sha"
+  [[ -f "$result" && ! -L "$result" && "$result" -nt "$request" ]]
+  jq -e --arg sha "$sha" '.status == "ok" and .sha == $sha' "$result" >/dev/null
+  jq -c . "$report"
+  git log -2 --format='%H %P %s' "$sha"
+  git diff --stat "$previous" "$sha"
+  previous=$sha
+done
+test "$previous" = "$(git rev-parse HEAD)"
+SH
+```
+
+**Pass** when one invocation reaches the three-cycle limit with exit 0, all three items pass verification, each cycle adds one implementation commit and one backlog commit by fast-forward, and the three distinct SHAs agree across the reports, requests, results and branch history. Require a clean worktree, a passing history scan and matching bundled-skill hashes. Treat a guard failure, timeout, invalid or missing result, SHA mismatch, or early stop as a failed trial. Preserve the logs and pending files for review. A retry starts from a fresh isolated trial.
+
+### Later trials with five and ten cycles, then a restart
 
 Run the following simulated receiver only in the disposable clone, in a separate terminal. It acknowledges the SHA only when it matches the local `main`. It performs no push or deployment.
 
@@ -249,7 +434,7 @@ while sleep 1; do
 done
 ```
 
-Use fresh trial clones for the 5-cycle and 10-cycle runs, or reconcile and archive the previous request manually after confirming its result. Supply at least the corresponding number of harmless tasks.
+Use fresh trial clones for the 5-cycle and 10-cycle runs, or reconcile and archive the previous request manually after confirming its result. Supply at least the corresponding number of harmless tasks. Initialize the bundled skills for each new trial state directory before starting its loop.
 
 ```sh
 dc exec -T -e MAX_CYCLES=5 codex-dev sh .autoloop/autoloop.sh
@@ -358,9 +543,9 @@ After reviewing the evidence and confirming the trial containers are gone, expli
 ## Settings, safeguards and stopping
 
 - `AUTOLOOP_CODEX_TIMEOUT` defaults to 900 seconds and accepts a positive integer. GNU `timeout` sends TERM and escalates after five seconds. A Linux child subreaper cleans up separate process groups and sessions before the control shell proceeds. The supervisor requires Python 3, GNU `timeout`, and a readable Linux procfs. `flock` holds `.deploy/.codex-loop.lock` across verification, agent execution, Git operations and the result wait. Keep that inode in place. `MAX_CYCLES`, `RESULT_TIMEOUT`, and `POLL` govern the loop. There is no automatic retry or API-key fallback. Inspect the recorded status, login and allowance after failures. [Linux child subreaper](https://man7.org/linux/man-pages/man2/PR_SET_CHILD_SUBREAPER.2const.html)
-- A restart with any existing request stops before verification. The running loop only accepts a fresh, matching-SHA result for its own request. It archives its acknowledged request when beginning another cycle. Agent, login and test output stays out of the loop log. Use `jq -r '.summary' .deploy/cycle.json` privately and check the host journal for deployment. Rotate operational logs.
+- A restart with any existing request stops before verification. The running loop only accepts a fresh, matching-SHA result for its own request. It archives its acknowledged request when beginning another cycle and leaves the final acknowledged request in place at the cycle limit. Agent, login and test output stays out of the loop log. Use `jq -r '.summary' .deploy/cycle.json` privately and check the host journal for deployment. Rotate operational logs.
 - Use `.autoloop/verify.sh` for builds, tests and a history secret scan. Include helper scripts used by verification in the watched paths. When migrating from the inner sandbox setup, install the V1 `.autoloop/config` and `CODEX_HOME/config.toml` and remove old permission profiles and the `AUTOLOOP_CODEX_ACCEPTANCE*` settings. You can keep the existing auth cache in the same dedicated trial state directory.
 - For unattended operation, run the loop inside tmux and append its output to a private log. `Ctrl-b d` detaches. `dc stop codex-dev` stops the isolated trial service. For live systems, disable the host watcher and timer before responding to pending deployment requests. Check for a running host deployment. Use the app's previous known-good image for immediate rollback and a reviewed revert for a durable rollback. The sample deploy command attempts to restore the previous image; investigate any failure to recover.
-- To switch agents, stop the loop, review the request, and use the Claude development image, separate state, [Claude skill](../examples/claude-code/autocycle.md) and [Claude config](../container/config.example). Both variants use `AUTOLOOP_CYCLE_CMD`. To return to Codex, install the current Codex scripts and templates together and run preflight before one trial cycle.
+- To switch agents, stop the loop, review the request, and use the Claude development image, separate state, [Claude skill](../examples/claude-code/autocycle.md) and [Claude config](../container/config.example). Both variants use `AUTOLOOP_CYCLE_CMD`. To return to Codex, install the current Codex scripts and templates together, then run preflight and bundled-skill initialization before one trial cycle.
 
-`make test` runs stubs and local Git fixtures. `make lint` runs ShellCheck. `sh tests/test-codex-offline.sh` uses the installed Codex CLI and gitleaks with synthetic credentials and without model invocation. Authenticated agent runs, Docker integration on the trial host with SELinux Enforcing, and the soak require separate environment validation.
+`make test` runs stubs and local Git fixtures. `make lint` runs ShellCheck. `sh tests/test-codex-offline.sh` uses the installed Codex CLI and gitleaks with synthetic credentials and without model invocation. The three-cycle trial, validation on other hosts and the soak remain pending.
