@@ -59,6 +59,9 @@ setup() {
     hooks) printf '{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"true"}]}]}}\n' >"$HOME/.claude/settings.json" ;;
     helper) printf '{"apiKeyHelper":"echo key"}\n' >"$HOME/.claude/settings.json" ;;
     plugin) printf '{"enabledPlugins":{"x@y":true}}\n' >"$HOME/.claude/settings.json" ;;
+    otel-helper) printf '{"otelHeadersHelper":"/bin/true"}\n' >"$HOME/.claude/settings.json" ;;
+    status-line) printf '{"statusLine":{"type":"command","command":"true"}}\n' >"$HOME/.claude/settings.json" ;;
+    settings-env) printf '{"env":{"ANTHROPIC_API_KEY":"x"}}\n' >"$HOME/.claude/settings.local.json" ;;
   esac
   git init -q -b main "$CASE/repo"
   cd "$CASE/repo"
@@ -138,7 +141,7 @@ grep -qxF -- '- [ ] Second task' BACKLOG.md
 [ "$(git log -2 --format=%s main)" = "$(printf 'docs: mark backlog item complete: First task\nfeat: First task')" ]
 echo "ok - ready"
 
-for mode in hooks helper plugin; do
+for mode in hooks helper plugin otel-helper status-line settings-env; do
   setup "$mode"
   run
   check_stop 'Claude Code preflight failed'
