@@ -27,7 +27,7 @@ claude -p --output-format json --dangerously-skip-permissions --strict-mcp-confi
 - It runs only after the same Docker isolation check as Codex (`AUTOLOOP_CODEX_ISOLATION=docker`, container marker, non-root, no capabilities, `no-new-privileges`, seccomp). Claude Code's own permission prompts are off, as Codex's sandbox is in V1: the container is the boundary.
 - The environment is cleared (`env -i`) except `PATH`, `HOME`, `TMPDIR` and `LANG`. The run is bounded by `AUTOLOOP_CODEX_TIMEOUT` (default 900 seconds) under `codex-supervise.py`, which also reaps leftover processes.
 - No MCP servers, no project or local settings, no saved session. Before each run the preflight stops if the user or managed settings define `hooks`, `apiKeyHelper`, AWS credential commands or enabled plugins.
-- The wrapper watches Claude Code's policy inputs: `~/.claude/settings*.json`, `~/.claude/CLAUDE.md`, `agents`, `skills`, `commands`, `output-styles`, `/etc/claude-code`, and any `CLAUDE.md`, `CLAUDE.local.md`, `.mcp.json` or `.claude/` in the workspace. A change stops the cycle before anything is committed.
+- The wrapper watches Claude Code's policy inputs: `~/.claude/settings*.json`, `~/.claude/CLAUDE.md`, `agents`, `skills`, `commands`, `output-styles`, `rules`, `/etc/claude-code`, and any `CLAUDE.md`, `CLAUDE.local.md`, `.mcp.json` or `.claude/` in the workspace. A change stops the cycle before anything is committed.
 - Only the final message is used. Markdown code fences around the JSON are removed; any other text makes the report invalid and the cycle stops.
 
 ## Status

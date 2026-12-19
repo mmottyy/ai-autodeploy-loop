@@ -36,7 +36,7 @@ codex_guard() (
     "$CODEX_HOME"/prompts "$CODEX_HOME"/plugins "$CODEX_HOME"/.agents \
     /etc/claude-code "$HOME"/.claude/settings.json "$HOME"/.claude/settings.local.json \
     "$HOME"/.claude/CLAUDE.md "$HOME"/.claude/agents "$HOME"/.claude/skills \
-    "$HOME"/.claude/commands "$HOME"/.claude/output-styles; do
+    "$HOME"/.claude/commands "$HOME"/.claude/output-styles "$HOME"/.claude/rules; do
     codex_policy_path "$path" || exit 1
   done
   find . \( -path './.git' -o -path './.deploy' \) -prune -o \

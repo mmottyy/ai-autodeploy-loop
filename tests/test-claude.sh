@@ -32,6 +32,7 @@ case $MODE in
   edit-settings) echo '{"permissions":{}}' >"$HOME/.claude/settings.json" ;;
   edit-project-settings) mkdir -p .claude; echo '{}' >.claude/settings.json ;;
   edit-claude-md) echo changed >CLAUDE.md ;;
+  edit-user-rules) mkdir -p "$HOME/.claude/rules"; echo changed >"$HOME/.claude/rules/x.md" ;;
   workspace-credentials) mkdir -p .claude; cp "$HOME/.claude/.credentials.json" .claude/.credentials.json ;;
 esac
 echo change >>app.txt
@@ -174,7 +175,7 @@ run
 check_stop 'the cycle reported an error'
 jq -e '.summary | startswith("Claude Code exec failed")' .deploy/cycle.json >/dev/null
 
-for mode in edit-settings edit-project-settings edit-claude-md workspace-credentials; do
+for mode in edit-settings edit-project-settings edit-claude-md edit-user-rules workspace-credentials; do
   setup "$mode"
   run
   check_stop 'a watched file'

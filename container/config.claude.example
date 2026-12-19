@@ -11,6 +11,6 @@ AUTOLOOP_NAME=myapp
 AUTOLOOP_GUARD_CODEX=yes
 AUTOLOOP_GUARD_CLAUDE_JSON=yes
 AUTOLOOP_GUARD_FILES=".claude CLAUDE.md CLAUDE.local.md AGENTS.md .mcp.json .autoloop .github .gitignore .gitleaks.toml .gitleaksignore deploy container"
-AUTOLOOP_GUARD_HOME_FILES=".claude/settings.json .claude/settings.local.json .claude/CLAUDE.md .claude/agents .claude/skills .claude/commands"
+AUTOLOOP_GUARD_HOME_FILES=".claude/settings.json .claude/settings.local.json .claude/CLAUDE.md .claude/agents .claude/skills .claude/commands .claude/rules .claude/output-styles"
 # Wrap each Claude Code invocation in a positive timeout, in seconds.
 # export AUTOLOOP_CODEX_TIMEOUT=900
