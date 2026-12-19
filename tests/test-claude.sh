@@ -18,6 +18,7 @@ CASE=$(dirname "$HOME")
 MODE=$(cat "$CASE/mode")
 echo call >>"$CASE/calls"
 [ -z "${ANTHROPIC_API_KEY:-}${ANTHROPIC_AUTH_TOKEN:-}${OTHER_TOKEN:-}" ]
+[ "${CLAUDE_CODE_DISABLE_AUTO_MEMORY:-}" = 1 ]
 [ ! -e "/proc/$$/fd/9" ]
 [ "$*" = '-p --output-format json --dangerously-skip-permissions --strict-mcp-config --setting-sources user --no-session-persistence' ]
 cat >"$CASE/prompt"

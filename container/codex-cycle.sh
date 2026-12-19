@@ -124,11 +124,12 @@ claude_preflight() (
 
 claude_exec() (
   # $1 prompt file, $2 normalized report file. Claude Code runs with the same Docker-only isolation
-  # as Codex, without its own permission prompts, MCP servers, project settings or saved sessions.
+  # as Codex, without its own permission prompts, MCP servers, project settings, saved sessions or auto memory
+  # (memory under ~/.claude/projects would carry instructions into later cycles unwatched).
   codex_check_docker || exit 1
   raw=$2.raw
   python3 -I .autoloop/codex-supervise.py "${AUTOLOOP_CODEX_TIMEOUT:-900}" \
-    env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" LANG=C.UTF-8 \
+    env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" LANG=C.UTF-8 CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 \
     claude -p --output-format json --dangerously-skip-permissions --strict-mcp-config \
     --setting-sources user --no-session-persistence <"$1" >"$raw" 2>/dev/null || exit
   # Keep only the final message. Drop Markdown fences so a fenced JSON object still parses.
