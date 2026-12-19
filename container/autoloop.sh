@@ -157,6 +157,12 @@ load_config() {
   GUARD_CLAUDE_JSON=${AUTOLOOP_GUARD_CLAUDE_JSON:-yes}
   GUARD_CODEX=${AUTOLOOP_GUARD_CODEX:-no}
   if [ "$GUARD_CODEX" = yes ]; then
+    # The wrapper mode (codex-cycle.sh) runs Codex or, with AUTOLOOP_AGENT=claude, Claude Code.
+    AUTOLOOP_AGENT=${AUTOLOOP_AGENT:-codex}
+    case $AUTOLOOP_AGENT in
+      codex | claude) export AUTOLOOP_AGENT ;;
+      *) stop "AUTOLOOP_AGENT must be codex or claude" 2 ;;
+    esac
     CODEX_HOME=$(realpath -m -- "${CODEX_HOME:-$HOME/.codex}")
     case "$CODEX_HOME/" in
       "$top/"* | /) stop "CODEX_HOME must be outside the workspace" 2 ;;
@@ -164,15 +170,20 @@ load_config() {
     case "$top/" in
       "$CODEX_HOME/"*) stop "the workspace must be outside CODEX_HOME" 2 ;;
     esac
-    [ -f "$CODEX_HOME/config.toml" ] || stop "Codex config.toml is missing" 2
+    if [ "$AUTOLOOP_AGENT" = codex ]; then
+      [ -f "$CODEX_HOME/config.toml" ] || stop "Codex config.toml is missing" 2
+    fi
     [ -z "$(git ls-files -- ':(glob)**/.codex/auth.json')" ] || stop "Codex credentials are tracked by Git" 2
+    [ -z "$(git ls-files -- ':(glob)**/.claude/.credentials.json')" ] ||
+      stop "Claude credentials are tracked by Git" 2
     # Give each run its own temporary directory.
     TMPDIR=$(mktemp -d /tmp/autoloop-codex.XXXXXX)
     trap 'rm -rf -- "$TMPDIR"' EXIT
     trap 'exit 130' HUP INT TERM
     export TMPDIR
     export CODEX_HOME
-    unset OPENAI_API_KEY CODEX_API_KEY CODEX_ACCESS_TOKEN
+    # Subscription logins only: API keys in the environment would switch billing and widen exposure.
+    unset OPENAI_API_KEY CODEX_API_KEY CODEX_ACCESS_TOKEN ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN
     [ -d .autoloop ] && [ ! -L .autoloop ] &&
       [ -f .autoloop/codex-cycle.sh ] && [ ! -L .autoloop/codex-cycle.sh ] ||
       stop "Codex cycle script must be a regular file in .autoloop" 2
@@ -208,7 +219,11 @@ main() {
   fi
   BASE=$(guard_hash) || stop "could not record watched files"
   if [ "$GUARD_CODEX" = yes ]; then
-    codex_preflight || stop "Codex preflight failed"
+    if [ "$AUTOLOOP_AGENT" = claude ]; then
+      codex_preflight || stop "Claude Code preflight failed"
+    else
+      codex_preflight || stop "Codex preflight failed"
+    fi
   fi
   log "started (MAX_CYCLES=$MAX_CYCLES). Recorded the hashes of the watched files"
   [ "$(git branch --show-current)" = "$BRANCH" ] || stop "not on $BRANCH"

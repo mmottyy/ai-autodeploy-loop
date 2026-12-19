@@ -1,0 +1,16 @@
+# Install as .autoloop/config. Claude Code runs through the same wrapper as Codex (docs/claude.md):
+# the script picks the item, branches, commits, scans, updates BACKLOG.md and writes cycle.json.
+AUTOLOOP_CYCLE_CMD='sh .autoloop/codex-cycle.sh'
+AUTOLOOP_VERIFY_CMD='sh .autoloop/codex-cycle.sh --verify'
+export AUTOLOOP_VERIFY_CMD
+export AUTOLOOP_AGENT=claude
+# Opt in only in the hardened Docker development container. Claude Code runs there without permission prompts.
+export AUTOLOOP_CODEX_ISOLATION=docker
+AUTOLOOP_NAME=myapp
+# AUTOLOOP_BRANCH=main
+AUTOLOOP_GUARD_CODEX=yes
+AUTOLOOP_GUARD_CLAUDE_JSON=yes
+AUTOLOOP_GUARD_FILES=".claude CLAUDE.md CLAUDE.local.md AGENTS.md .mcp.json .autoloop .github .gitignore .gitleaks.toml .gitleaksignore deploy container"
+AUTOLOOP_GUARD_HOME_FILES=".claude/settings.json .claude/settings.local.json .claude/CLAUDE.md .claude/agents .claude/skills .claude/commands .claude/rules .claude/output-styles"
+# Wrap each Claude Code invocation in a positive timeout, in seconds.
+# export AUTOLOOP_CODEX_TIMEOUT=900

@@ -11,6 +11,8 @@ It is a small set of POSIX shell scripts and systemd units, extracted from a rea
 
 Choose Claude Code or OpenAI Codex CLI through `AUTOLOOP_CYCLE_CMD`. Codex uses `codex exec` and ChatGPT account
 sign-in. See [Codex setup on Oracle Linux 8/9 and OCI Ampere ARM64](docs/codex.md) or the [Japanese guide](docs/codex.ja.md).
+Claude Code can also run through the same Codex-style wrapper, where the script owns Git, `BACKLOG.md` and `cycle.json`
+and the agent only edits files: set `AUTOLOOP_AGENT=claude` ([guide](docs/claude.md), [日本語](docs/claude.ja.md)).
 
 ---
 
@@ -123,6 +125,7 @@ only after its own verification passes.
 | `container/config.example` `verify.sh.example` | examples of `.autoloop/config` and `.autoloop/verify.sh` |
 | `examples/claude-code/autocycle.md` | a self-contained `/autocycle` skill for Claude Code |
 | `container/config.codex.example`, `container/codex-cycle.sh`, `examples/codex/` | Codex loop config, cycle runner, instructions, CLI settings and Docker development image |
+| `container/config.claude.example` | Loop config for Claude Code through the same cycle runner (`AUTOLOOP_AGENT=claude`, [docs/claude.md](docs/claude.md)) |
 | `examples/qa/qa-screenshot.js` | a fixed screenshot command for unattended QA |
 | `examples/docker/` | `Dockerfile` with a test stage, allowlist `.dockerignore`, `test-dockerignore.sh`, `compose.yaml`, an example `deploy.sh` |
 | `tests/`, `scripts/test.sh` | tests with stubs (no docker, no network, no real agent) |
@@ -210,7 +213,8 @@ Loop: `.autoloop/config` in the repository (or `AUTOLOOP_CONFIG`; see `container
 | `AUTOLOOP_GUARD_FILES` | | repository paths to watch (default: Claude Code settings and instruction files, `.autoloop`) |
 | `AUTOLOOP_GUARD_HOME_FILES` | | paths under `$HOME` to watch (default: `~/.claude` settings, agents, skills, commands, plugins) |
 | `AUTOLOOP_GUARD_CLAUDE_JSON` | | also compare permission keys of `~/.claude.json` (default `yes`) |
-| `AUTOLOOP_GUARD_CODEX` | | watch Codex policy inputs and use fixed loop diagnostics (default `no`, enabled in the Codex example) |
+| `AUTOLOOP_GUARD_CODEX` | | use the wrapper mode (`codex-cycle.sh`): watch the agent's policy inputs and use fixed loop diagnostics (default `no`, enabled in the Codex and Claude wrapper examples) |
+| `AUTOLOOP_AGENT` | | agent for the wrapper mode: `codex` (default) or `claude` |
 | `AUTOLOOP_NAME` / `AUTOLOOP_BRANCH` | | name used in messages / branch (default `main`) |
 | `MAX_CYCLES` `RESULT_TIMEOUT` `POLL` | | environment variables (or `AUTOLOOP_*` in the config): 5 cycles, 1200 s, 10 s |
 

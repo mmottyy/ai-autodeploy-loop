@@ -1,7 +1,16 @@
 #!/bin/sh
 # Runs in the dev container, via AUTOLOOP_CYCLE_CMD. Only the wrapper writes cycle.json.
+# The agent only edits the working tree. AUTOLOOP_AGENT selects it: codex (default) or claude (Claude Code).
+# Git writes, BACKLOG.md, the secret scan, the fast-forward and cycle.json stay in this script for both.
 
 # Source once at loop startup so post-cycle checks use the original functions.
+autoloop_agent() {
+  case ${AUTOLOOP_AGENT:-codex} in
+    codex | claude) printf '%s\n' "${AUTOLOOP_AGENT:-codex}" ;;
+    *) return 1 ;;
+  esac
+}
+
 codex_policy_path() {
   if [ ! -e "$1" ] && [ ! -L "$1" ]; then
     printf 'absent %s\n' "$1"
@@ -24,12 +33,17 @@ codex_guard() (
     "$CODEX_HOME"/config.toml "$CODEX_HOME"/*.config.toml "$CODEX_HOME"/requirements.toml \
     "$CODEX_HOME"/AGENTS.md "$CODEX_HOME"/AGENTS.override.md "$CODEX_HOME"/rules \
     "$CODEX_HOME"/skills "$CODEX_HOME"/agents "$CODEX_HOME"/hooks.json \
-    "$CODEX_HOME"/prompts "$CODEX_HOME"/plugins "$CODEX_HOME"/.agents; do
+    "$CODEX_HOME"/prompts "$CODEX_HOME"/plugins "$CODEX_HOME"/.agents \
+    /etc/claude-code "$HOME"/.claude/settings.json "$HOME"/.claude/settings.local.json \
+    "$HOME"/.claude/CLAUDE.md "$HOME"/.claude/agents "$HOME"/.claude/skills \
+    "$HOME"/.claude/commands "$HOME"/.claude/output-styles "$HOME"/.claude/rules; do
     codex_policy_path "$path" || exit 1
   done
   find . \( -path './.git' -o -path './.deploy' \) -prune -o \
     \( -name AGENTS.md -o -name AGENTS.override.md -o -name .gitattributes \
-       -o -name .codex -o -path '*/.codex/*' -o -name .agents -o -path '*/.agents/*' \) \
+       -o -name .codex -o -path '*/.codex/*' -o -name .agents -o -path '*/.agents/*' \
+       -o -name CLAUDE.md -o -name CLAUDE.local.md -o -name .mcp.json \
+       -o -name .claude -o -path '*/.claude/*' \) \
     \( -type d -printf 'dir %m %p\n' -o \
        -type f -links 1 -printf 'file %m %p\n' -exec sha256sum -- {} + -o -exec false {} + \)
 )
@@ -88,11 +102,51 @@ codex_lock_workspace() {
   [ "$(stat -c %h -- "$lock")" -eq 1 ] && flock -n 9
 }
 
+claude_preflight() (
+  set -eu
+  command -v claude >/dev/null 2>&1 || exit 1
+  # Only user and managed settings load (--setting-sources user). Commands configured there would run
+  # outside the wrapper's control, so this profile must define no hooks, helper or status commands,
+  # environment block or enabled plugins.
+  for settings in "$HOME/.claude/settings.json" "$HOME/.claude/settings.local.json" \
+    /etc/claude-code/managed-settings.json; do
+    [ ! -L "$settings" ] || exit 1
+    [ -e "$settings" ] || continue
+    [ -f "$settings" ] || exit 1
+    jq -e '
+      type == "object" and ((.hooks // {}) == {}) and ((.env // {}) == {}) and
+      ([has("apiKeyHelper", "awsAuthRefresh", "awsCredentialExport", "otelHeadersHelper", "statusLine")]
+        | any | not) and
+      ([(.enabledPlugins // {})[] | select(. == true)] | length == 0)
+    ' "$settings" >/dev/null 2>&1 || exit 1
+  done
+)
+
+claude_exec() (
+  # $1 prompt file, $2 normalized report file. Claude Code runs with the same Docker-only isolation
+  # as Codex, without its own permission prompts, MCP servers, project settings, saved sessions or auto memory
+  # (memory under ~/.claude/projects would carry instructions into later cycles unwatched).
+  codex_check_docker || exit 1
+  raw=$2.raw
+  python3 -I .autoloop/codex-supervise.py "${AUTOLOOP_CODEX_TIMEOUT:-900}" \
+    env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" LANG=C.UTF-8 CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 \
+    claude -p --output-format json --dangerously-skip-permissions --strict-mcp-config \
+    --setting-sources user --no-session-persistence <"$1" >"$raw" 2>/dev/null || exit
+  # Keep only the final message. Drop Markdown fences so a fenced JSON object still parses.
+  jq -er 'select(type == "object" and .type == "result" and .is_error == false) | .result |
+    select(type == "string")' "$raw" 2>/dev/null | sed '/^[[:blank:]]*```/d' >"$2"
+)
+
 codex_preflight() (
   set -eu
   codex_check_docker || exit 1
   command -v timeout >/dev/null 2>&1 || exit 1
   python3 -I .autoloop/codex-supervise.py --check >/dev/null 2>&1 || exit 1
+  agent=$(autoloop_agent) || exit 1
+  if [ "$agent" = claude ]; then
+    claude_preflight
+    exit
+  fi
   # Keep this unattended profile free of local execution rules and MCP servers.
   for rules in "$CODEX_HOME/rules" /etc/codex/rules; do
     [ ! -L "$rules" ] || exit 1
@@ -177,6 +231,33 @@ report() {
   exit 0
 }
 
+preserve_work() {
+  # Like the skill mode: keep the agent's partial work on the feature branch as a wip commit for a human,
+  # then return to the target branch so the workspace is clean. Anything unexpected leaves it as it is.
+  [ "$(git branch --show-current)" = "$feature" ] && [ "$(git rev-parse HEAD)" = "$base" ] || return 0
+  git diff --cached --quiet && cmp -s BACKLOG.md "$scratch/backlog" || return 0
+  workspace=$(git status --porcelain) || return 0
+  if [ -n "$workspace" ]; then
+    [ -z "$(find . -name .git -prune -o \( -path '*/.codex/auth.json' -o -path '*/.claude/.credentials.json' \) \
+      -print -quit)" ] || return 0
+    git_quiet add -A -- . || return 0
+    if ! scan_staged; then
+      git_quiet reset || :
+      return 0
+    fi
+    git_quiet commit -m "wip: $1: $item_text" || return 0
+    git_quiet switch "$branch" || :
+  elif git_quiet switch "$branch"; then
+    git_quiet branch -d "$feature" || :
+  fi
+}
+
+stop_on_feature() {
+  check_policy
+  preserve_work "$1"
+  report "$1" "" "$2"
+}
+
 check_policy() {
   current=$(codex_snapshot) || report error "" "A watched file became unreadable or unsafe"
   [ "$current" = "$baseline" ] || report error "" "A watched file changed"
@@ -196,8 +277,16 @@ codex_main() {
     fail "the deploy directory must be ignored and untracked"
   fi
   [ -n "${CODEX_HOME:-}" ] && [ -n "${AUTOLOOP_VERIFY_CMD:-}" ] || fail "start through the Codex loop config"
+  agent=$(autoloop_agent) || fail "AUTOLOOP_AGENT must be codex or claude"
+  if [ "$agent" = claude ]; then
+    agent_name="Claude Code"
+    scratch_parent=${TMPDIR:-/tmp}
+  else
+    agent_name=Codex
+    scratch_parent=$CODEX_HOME
+  fi
   base=$(git rev-parse HEAD)
-  scratch=$(mktemp -d "$CODEX_HOME/.autoloop.XXXXXX")
+  scratch=$(mktemp -d "$scratch_parent/.autoloop.XXXXXX")
   report_tmp=
   trap 'rm -rf -- "$scratch"; if [ -n "$report_tmp" ]; then rm -f -- "$report_tmp"; fi' EXIT
   trap 'exit 130' HUP INT TERM
@@ -223,12 +312,18 @@ codex_main() {
   ' "$scratch/backlog")
   [ -n "$selection" ] || report no-work "" "No unchecked item under Next"
   item=$(sed -n "${selection}p" "$scratch/backlog")
+  # The human-written item text names the commits (one line, list marker and checkbox removed).
+  item_text=$(printf '%s\n' "$item" | sed 's/^[[:blank:]]*[-+*][[:blank:]]*\[ \][[:blank:]]*//' | cut -c1-72)
+  feature=
 
   baseline=$(codex_snapshot) || report error "" "A watched file could not be recorded"
-  codex_preflight || report error "" "Codex preflight failed"
+  codex_preflight || report error "" "$agent_name preflight failed"
   check_policy
-  if ! login=$(codex_cli login status 2>&1) || ! printf '%s\n' "$login" | grep -qxF 'Logged in using ChatGPT'; then
-    report needs-human "" "ChatGPT login required"
+  # Claude Code has no separate login check; a missing login fails the run below.
+  if [ "$agent" = codex ]; then
+    if ! login=$(codex_cli login status 2>&1) || ! printf '%s\n' "$login" | grep -qxF 'Logged in using ChatGPT'; then
+      report needs-human "" "ChatGPT login required"
+    fi
   fi
   feature="feat/autocycle-$(date -u +%Y%m%d-%H%M%S)-$$"
   git_quiet switch --no-track -c "$feature" || report error "" "Could not create the feature branch"
@@ -239,30 +334,33 @@ codex_main() {
   } >"$scratch/prompt"
   check_policy
   agent_status=0
-  codex_cli exec --strict-config --ephemeral --color never \
-    --output-last-message "$scratch/response.json" - <"$scratch/prompt" >/dev/null 2>&1 || agent_status=$?
+  if [ "$agent" = claude ]; then
+    claude_exec "$scratch/prompt" "$scratch/response.json" >/dev/null 2>&1 || agent_status=$?
+  else
+    codex_cli exec --strict-config --ephemeral --color never \
+      --output-last-message "$scratch/response.json" - <"$scratch/prompt" >/dev/null 2>&1 || agent_status=$?
+  fi
   check_policy
   case $agent_status in
     0) ;;
     124 | 137)
-      printf '%s\n' 'codex cycle: execution timed out or was killed' >&2
-      report error "" "Codex execution timed out or was killed" ;;
-    *) report error "" "Codex exec failed (check login, usage limits and connectivity)" ;;
+      printf '%s\n' "$agent cycle: execution timed out or was killed" >&2
+      stop_on_feature error "$agent_name execution timed out or was killed" ;;
+    *) stop_on_feature error "$agent_name exec failed (check login, usage limits and connectivity)" ;;
   esac
-  [ -s "$scratch/response.json" ] || fail "no cycle.json (Codex returned no report)"
+  [ -s "$scratch/response.json" ] || fail "no cycle.json ($agent_name returned no report)"
   status=$(jq -ers '
     if length == 1 and (.[0] | type == "object") then .[0].status else null end
     | select(. == "ready" or . == "test-failed" or . == "needs-dependency" or . == "needs-human" or . == "error")
-  ' "$scratch/response.json" 2>/dev/null) || fail "invalid Codex JSON report"
-  [ "$status" = ready ] || report "$status" "" "Codex stopped on the feature branch"
+  ' "$scratch/response.json" 2>/dev/null) || fail "invalid $agent_name JSON report"
+  [ "$status" = ready ] || stop_on_feature "$status" "$agent_name stopped; partial work is kept on $feature"
 
   if [ "$(git branch --show-current)" != "$feature" ] || [ "$(git rev-parse HEAD)" != "$base" ] ||
     ! git diff --cached --quiet || ! cmp -s BACKLOG.md "$scratch/backlog"; then
     report error "" "Branch, index, or backlog changed unexpectedly"
   fi
   if ! sh -c "$AUTOLOOP_VERIFY_CMD" </dev/null >/dev/null 2>&1; then
-    check_policy
-    report test-failed "" "Verification failed on the feature branch"
+    stop_on_feature test-failed "Verification failed; the work is kept on $feature"
   fi
   check_policy
   if [ "$(git branch --show-current)" != "$feature" ] || [ "$(git rev-parse HEAD)" != "$base" ] ||
@@ -273,11 +371,13 @@ codex_main() {
 
   [ -z "$(find . -name .git -prune -o -path '*/.codex/auth.json' -print -quit)" ] ||
     report error "" "Codex credentials must stay outside Git"
+  [ -z "$(find . -name .git -prune -o -path '*/.claude/.credentials.json' -print -quit)" ] ||
+    report error "" "Claude credentials must stay outside Git"
   git_quiet add -A -- . || report error "" "Could not stage the implementation"
   git diff --cached --quiet && report needs-human "" "The implementation made no changes"
   scan_staged || report error "" "Staged secret scan failed"
   check_policy
-  git_quiet commit -m "feat: implement one backlog item" || report error "" "Implementation commit failed"
+  git_quiet commit -m "feat: $item_text" || report error "" "Implementation commit failed"
 
   if [ ! -f BACKLOG.md ] || [ -L BACKLOG.md ] || [ "$(stat -c %h -- BACKLOG.md)" -ne 1 ] ||
     ! cmp -s BACKLOG.md "$scratch/backlog"; then
@@ -288,7 +388,7 @@ codex_main() {
     report error "" "Backlog staging or secret scan failed"
   fi
   check_policy
-  git_quiet commit -m "docs: mark backlog item complete" || report error "" "Backlog commit failed"
+  git_quiet commit -m "docs: mark backlog item complete: $item_text" || report error "" "Backlog commit failed"
 
   check_policy
   [ "$(git rev-parse --verify "refs/heads/$branch")" = "$base" ] || report error "" "Target branch changed"
