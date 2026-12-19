@@ -26,6 +26,7 @@ case $(git branch --show-current) in feat/*) ;; *) exit 2 ;; esac
 result() { jq -n --arg text "$1" '{type: "result", subtype: "success", is_error: false, result: $text}'; }
 case $MODE in
   needs-human) result '{"status":"needs-human"}'; exit 0 ;;
+  partial) echo partial >>app.txt; result '{"status":"needs-dependency"}'; exit 0 ;;
   is-error) jq -n '{type: "result", is_error: true, result: "{\"status\":\"ready\"}"}'; exit 0 ;;
   prose) result 'Done. fixture-secret {"status":"ready"}'; exit 0 ;;
   exit) echo fixture-secret; exit 3 ;;
@@ -134,6 +135,7 @@ grep -qxF -- '- [x] First task' BACKLOG.md
 grep -qxF -- '- [ ] Second task' BACKLOG.md
 [ "$(cat "$CASE/scans")" = "$(printf 'app.txt\nBACKLOG.md')" ]
 [ -z "$(git branch --list 'feat/*')" ]
+[ "$(git log -2 --format=%s main)" = "$(printf 'docs: mark backlog item complete: First task\nfeat: First task')" ]
 echo "ok - ready"
 
 for mode in hooks helper plugin; do
@@ -159,7 +161,20 @@ check_stop 'Claude credentials are tracked by Git' 2
 setup needs-human
 run
 check_stop 'a human decision is needed'
-jq -e '.status == "needs-human" and .summary == "Claude Code stopped on the feature branch"' .deploy/cycle.json >/dev/null
+jq -e '.status == "needs-human" and (.summary | startswith("Claude Code stopped"))' .deploy/cycle.json >/dev/null
+# Nothing to keep: back on main and the empty feature branch is gone.
+[ "$(git branch --show-current)" = main ] && [ -z "$(git branch --list 'feat/*')" ] && [ -z "$(git status --porcelain)" ]
+
+setup partial
+run
+check_stop 'a new dependency is needed'
+# Partial work is kept as a scanned wip commit on the feature branch; main stays clean.
+[ "$(git branch --show-current)" = main ] && [ -z "$(git status --porcelain)" ]
+feature=$(git branch --list 'feat/*' --format='%(refname:short)')
+[ "$(git log -1 --format=%s "$feature")" = 'wip: needs-dependency: First task' ]
+[ "$(git rev-parse "$feature~1")" = "$original" ]
+[ "$(cat "$CASE/scans")" = app.txt ]
+echo "ok - partial work kept"
 
 setup is-error
 run

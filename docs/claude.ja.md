@@ -28,6 +28,7 @@ claude -p --output-format json --dangerously-skip-permissions --strict-mcp-confi
 - 環境変数は `PATH`・`HOME`・`TMPDIR`・`LANG` 以外を消す（`env -i`）。`codex-supervise.py` のもとで `AUTOLOOP_CODEX_TIMEOUT`（既定 900 秒）で打ち切り、残ったプロセスも片付ける。
 - MCP サーバー・プロジェクトとローカルの設定・セッションの保存は使わない。毎回の事前確認で、ユーザーか管理者の設定に `hooks`、`apiKeyHelper`、AWS の認証コマンド、有効なプラグインがあれば止まる。
 - ラッパーは Claude Code の方針ファイルを見張る: `~/.claude/settings*.json`、`~/.claude/CLAUDE.md`、`agents`、`skills`、`commands`、`output-styles`、`rules`、`/etc/claude-code`、作業フォルダ内の `CLAUDE.md`・`CLAUDE.local.md`・`.mcp.json`・`.claude/`。変わればコミットの前にサイクルを止める。
+- コミットにはバックログの項目名を付ける（`feat: <項目>`、`docs: mark backlog item complete: <項目>`）。Claude Code が止まった場合や fast-forward 前に検証が失敗した場合、途中の作業は秘密情報の検査のあと feature ブランチに `wip: <状態>: <項目>` としてコミットし、対象ブランチに戻る（スキル方式と同じ）。
 - 使うのは最後のメッセージだけ。JSON を囲む Markdown のコードフェンスは取り除く。それ以外の文章が混じれば報告は無効になり、サイクルは止まる。
 
 ## 状況

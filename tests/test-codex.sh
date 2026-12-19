@@ -276,6 +276,7 @@ for mode in ready state legacy-acceptance-file; do
   [ -z "$(git ls-files -- ':(glob)**/.codex/auth.json')" ]
   [ "$(cat "$CASE/scans")" = "$(printf 'app.txt\nBACKLOG.md')" ]
   [ "$(wc -l <"$CASE/verifies")" -eq 4 ]
+  [ "$(git log -2 --format=%s main)" = "$(printf 'docs: mark backlog item complete: First task\nfeat: First task')" ]
   echo "ok - $mode"
 done
 
@@ -409,6 +410,11 @@ for mode in test-failed verify-fails post-merge-fail; do
   check_stop 'tests kept failing'
   if [ "$mode" != post-merge-fail ]; then
     [ "$(git rev-parse main)" = "$original" ]
+    [ "$(git branch --show-current)" = main ] && [ -z "$(git status --porcelain)" ]
+  fi
+  if [ "$mode" = verify-fails ]; then
+    feature=$(git branch --list 'feat/*' --format='%(refname:short)')
+    [ "$(git log -1 --format=%s "$feature")" = 'wip: test-failed: First task' ]
   fi
 done
 

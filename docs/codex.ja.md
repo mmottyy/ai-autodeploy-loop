@@ -320,7 +320,7 @@ grep -Fq 'no deploy result within 10s' "$EVIDENCE/single-cycle.log"
 dc exec -T codex-dev jq -e --arg sha "$head_sha" '.status == "ready" and .sha == $sha' .deploy/cycle.json
 ```
 
-**合格**は、選ばれた項目だけが完了し、実装・バックログの両コミットがステージ検査を通り、対象ブランチが fast-forward され、`cycle.json`、`request`、HEAD が同じ SHA を示すこと。ホスト監視がないため、結果待ちタイムアウトによる終了コード 1 は想定内。**停止**は、改変、不正なレポート、検証失敗、SHA 不一致。**復旧**は、feature ブランチ、差分、レポートを確認する。fast-forward 後に失敗した場合は、対象ブランチの変更をレビューまたは取り消してから再開する。未解決の要求は調査のために残る。
+**合格**は、選ばれた項目だけが完了し、実装・バックログの両コミットがステージ検査を通り、対象ブランチが fast-forward され、`cycle.json`、`request`、HEAD が同じ SHA を示すこと。ホスト監視がないため、結果待ちタイムアウトによる終了コード 1 は想定内。**停止**は、改変、不正なレポート、検証失敗、SHA 不一致。**復旧**は、feature ブランチ、差分、レポートを確認する。Codex が止まった場合や fast-forward 前に検証が失敗した場合、途中の作業はステージ検査を通したうえで feature ブランチに `wip: <状態>: <項目>` としてコミットされ、対象ブランチに戻るので、作業ツリーはきれいになる。検査に引っかかった場合は、コミットせず feature ブランチに残す。fast-forward 後に失敗した場合は、対象ブランチの変更をレビューまたは取り消してから再開する。未解決の要求は調査のために残る。
 
 ループ停止後、初期化直後と停止後の標準スキルのハッシュを照合する。スナップショットには Codex の改変監視と同じパス、モード、ファイルハッシュの検査を使う。
 
@@ -568,6 +568,6 @@ test -z "$(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT")"
 - 既存の要求がある場合、再起動したループは事前検証より前に停止する。実行中は自身の要求より新しく、SHA が一致する結果だけを採用する。同じループが次のサイクルに進む際に成功を確認済みの要求を退避し、上限で停止した場合は最後の要求を残す。エージェント・認証・検証の生出力はループログへ流さない。理由は非公開の端末で `jq -r '.summary' .deploy/cycle.json` で確認し、デプロイの詳細はホストの journal を確認する。運用ログはローテーションする。
 - `.autoloop/verify.sh` でビルド・テストと履歴の秘密検査を実施する。監視パスには検証に使う補助スクリプトも含める。既存のサンドボックス版から移行する場合は、V1 の `.autoloop/config` と `CODEX_HOME/config.toml` に更新し、内部権限プロファイルや `AUTOLOOP_CODEX_ACCEPTANCE*` の設定を取り除く。設定の更新時は同じ試験用状態ディレクトリにある既存の認証キャッシュを保持できる。
 - 無人運転では tmux 内で起動し、非公開ログに追記する。`Ctrl-b d` で離脱できる。`dc stop codex-dev` は隔離した試験サービスを停止する。運用環境で未処理のデプロイ要求を扱うときは、先にホスト監視とタイマーを停止し、起動済みのデプロイを確認する。即時復旧はアプリの既知の正常イメージを使い、恒久対応はレビュー済みの revert を使う。デプロイ例は旧イメージへの復旧を試みるため、復旧失敗は別途調査する。
-- Claude Code に切り替える場合はループを停止し、要求を確認して、Claude 用イメージと別の状態ディレクトリ、[Claude のスキル](../examples/claude-code/autocycle.md)と[設定](../container/config.example)を使う。どちらも `AUTOLOOP_CYCLE_CMD` で切り替える。Codex に戻す場合は現行のスクリプト・設定をまとめて入れ替え、事前検査と標準スキルの初期化を済ませてから単一サイクルを行う。
+- Claude Code に切り替える場合はループを停止し、要求を確認して、Claude 用イメージと別の状態ディレクトリを用意し、[同じラッパーで動かす設定](../container/config.claude.example)（[手順](claude.ja.md)）を使う。従来の[Claude のスキル](../examples/claude-code/autocycle.md)と[設定](../container/config.example)も使える。どちらも `AUTOLOOP_CYCLE_CMD` で切り替える。Codex に戻す場合は現行のスクリプト・設定をまとめて入れ替え、事前検査と標準スキルの初期化を済ませてから単一サイクルを行う。
 
 `make test` はスタブとローカル Git フィクスチャを使用する。`make lint` は ShellCheck を実行する。`sh tests/test-codex-offline.sh` はインストール済みの Codex CLI と gitleaks を使い、合成の認証情報でモデルを呼び出さずに検証する。他のホスト環境と長時間運転は未検証です。

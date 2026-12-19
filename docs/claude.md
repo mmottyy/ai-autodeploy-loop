@@ -28,6 +28,7 @@ claude -p --output-format json --dangerously-skip-permissions --strict-mcp-confi
 - The environment is cleared (`env -i`) except `PATH`, `HOME`, `TMPDIR` and `LANG`. The run is bounded by `AUTOLOOP_CODEX_TIMEOUT` (default 900 seconds) under `codex-supervise.py`, which also reaps leftover processes.
 - No MCP servers, no project or local settings, no saved session. Before each run the preflight stops if the user or managed settings define `hooks`, `apiKeyHelper`, AWS credential commands or enabled plugins.
 - The wrapper watches Claude Code's policy inputs: `~/.claude/settings*.json`, `~/.claude/CLAUDE.md`, `agents`, `skills`, `commands`, `output-styles`, `rules`, `/etc/claude-code`, and any `CLAUDE.md`, `CLAUDE.local.md`, `.mcp.json` or `.claude/` in the workspace. A change stops the cycle before anything is committed.
+- Commits are named after the backlog item (`feat: <item>`, `docs: mark backlog item complete: <item>`). If Claude Code stops or tests fail before the fast-forward, partial work is committed on the feature branch as `wip: <status>: <item>` after the secret scan, and the workspace returns to the target branch, as in the skill mode.
 - Only the final message is used. Markdown code fences around the JSON are removed; any other text makes the report invalid and the cycle stops.
 
 ## Status
