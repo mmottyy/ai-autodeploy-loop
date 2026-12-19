@@ -1,0 +1,35 @@
+# Claude Code を Codex と同じラッパーで動かす
+
+[English](claude.md)
+
+Claude Code は、Codex と同じサイクルのスクリプト（`container/codex-cycle.sh`）で動かせる。`Next` の最初の未完了項目を選ぶこと、`feat/` ブランチを作ること、変更のステージと秘密情報の検査、コミット、`BACKLOG.md` の完了印、対象ブランチへの fast-forward、もう一度の検証、`.deploy/cycle.json` の作成は、エージェントではなくスクリプトが行う。Claude Code は作業ツリーを編集し、`{"status":"ready"}` のような JSON を1つ返すだけ。ループとホストは変わらない。
+
+これは、Claude Code 自身が Git を操作し、`BACKLOG.md` を書き換え、`cycle.json` を書いていた従来のスキル方式（`examples/claude-code/autocycle.md`）の後継。スキル方式も、すでに導入している環境のために残してある。新しく導入するときはラッパー方式を使うこと。
+
+## 導入
+
+1. [docs/codex.ja.md](codex.ja.md) の、強化した Docker 開発コンテナを使う（root 以外の UID、`cap_drop: [ALL]`、`no-new-privileges`、既定の seccomp。docker のソケット、ホストのホーム、Git やクラウドの認証情報は入れない）。イメージには git・jq・python3・util-linux・gitleaks と並べて Claude Code の CLI を入れる（例: `npm install --global @anthropic-ai/claude-code@<固定した版>`）。
+2. Claude 専用の状態ディレクトリを、コンテナのユーザーの `~/.claude`（と `~/.claude.json`）としてマウントし、コンテナの中で一度 Claude のサブスクリプションでログインする。作業フォルダの外に置くこと。ループは環境変数の `ANTHROPIC_API_KEY` と `ANTHROPIC_AUTH_TOKEN` を消す。
+3. プロジェクトに次をコピーする。
+   - `container/config.claude.example` → `.autoloop/config`
+   - `container/codex-cycle.sh`、`container/codex-supervise.py` → `.autoloop/`
+   - `examples/codex/autocycle.md` → `.autoloop/autocycle.md`（指示はエージェントに依存しない）
+   - `examples/codex/AGENTS.md` → `AGENTS.md`（ホストの ALLOW/DENY/URL_CHECK_PATHS を確認して写す）
+4. いつも通りループを起動する: `sh .autoloop/autoloop.sh`（`container/autoloop.sh` のコピー）。
+
+## Claude Code の起動のしかた
+
+```
+claude -p --output-format json --dangerously-skip-permissions --strict-mcp-config \
+  --setting-sources user --no-session-persistence
+```
+
+- Codex と同じ Docker の隔離チェック（`AUTOLOOP_CODEX_ISOLATION=docker`、コンテナの目印、root 以外、ケーパビリティなし、`no-new-privileges`、seccomp）を通ったときだけ動く。V1 の Codex が内側のサンドボックスを切るのと同じく、Claude Code の許可確認も切る。境界はコンテナ。
+- 環境変数は `PATH`・`HOME`・`TMPDIR`・`LANG` 以外を消す（`env -i`）。`codex-supervise.py` のもとで `AUTOLOOP_CODEX_TIMEOUT`（既定 900 秒）で打ち切り、残ったプロセスも片付ける。
+- MCP サーバー・プロジェクトとローカルの設定・セッションの保存は使わない。毎回の事前確認で、ユーザーか管理者の設定に `hooks`、`apiKeyHelper`、AWS の認証コマンド、有効なプラグインがあれば止まる。
+- ラッパーは Claude Code の方針ファイルを見張る: `~/.claude/settings*.json`、`~/.claude/CLAUDE.md`、`agents`、`skills`、`commands`、`output-styles`、`/etc/claude-code`、作業フォルダ内の `CLAUDE.md`・`CLAUDE.local.md`・`.mcp.json`・`.claude/`。変わればコミットの前にサイクルを止める。
+- 使うのは最後のメッセージだけ。JSON を囲む Markdown のコードフェンスは取り除く。それ以外の文章が混じれば報告は無効になり、サイクルは止まる。
+
+## 状況
+
+`tests/test-claude.sh` で、CLI のスタブを使って確かめている（ネットワークも本物のモデルも使わない）。試験用コンテナで本物の Claude Code CLI を動かした記録はまだない。本番のループを切り替える前に、使い捨てのクローンで一度試すこと。
