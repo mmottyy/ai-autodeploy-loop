@@ -107,17 +107,23 @@ claude_preflight() (
   command -v claude >/dev/null 2>&1 || exit 1
   # Only user and managed settings load (--setting-sources user). Commands configured there would run
   # outside the wrapper's control, so this profile must define no hooks, helper or status commands,
-  # environment block or enabled plugins.
+  # environment block or enabled plugins. New Claude Code versions add such settings, so besides the
+  # known names this also refuses any key that is named like one, and "command" at any depth.
+  # Booleans pass: switches such as disableAllHooks run nothing.
   for settings in "$HOME/.claude/settings.json" "$HOME/.claude/settings.local.json" \
-    /etc/claude-code/managed-settings.json; do
+    /etc/claude-code/managed-settings.json /etc/claude-code/managed-settings.d/*.json; do
     [ ! -L "$settings" ] || exit 1
     [ -e "$settings" ] || continue
     [ -f "$settings" ] || exit 1
     jq -e '
       type == "object" and ((.hooks // {}) == {}) and ((.env // {}) == {}) and
-      ([has("apiKeyHelper", "awsAuthRefresh", "awsCredentialExport", "otelHeadersHelper", "statusLine")]
-        | any | not) and
-      ([(.enabledPlugins // {})[] | select(. == true)] | length == 0)
+      ([has("apiKeyHelper", "awsAuthRefresh", "awsCredentialExport", "customHeadersHelper", "fileSuggestion",
+        "gcpAuthRefresh", "otelHeadersHelper", "policyHelper", "processWrapper", "sshHostCommands", "statusLine",
+        "subagentStatusLine", "prependPlugins", "appendPlugins")] | any | not) and
+      ([to_entries[] | select(.key | test("(Helper|Refresh|Export|Wrapper|Commands?|StatusLine)$")) |
+        select(.value | type != "boolean" and . != null)] | length == 0) and
+      ([.. | objects | has("command", "headersHelper", "bwrapPath", "socatPath")] | any | not) and
+      ([(.enabledPlugins // {})[] | select(. != false and . != null)] | length == 0)
     ' "$settings" >/dev/null 2>&1 || exit 1
   done
 )

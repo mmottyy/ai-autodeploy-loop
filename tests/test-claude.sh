@@ -62,6 +62,9 @@ setup() {
     plugin) printf '{"enabledPlugins":{"x@y":true}}\n' >"$HOME/.claude/settings.json" ;;
     otel-helper) printf '{"otelHeadersHelper":"/bin/true"}\n' >"$HOME/.claude/settings.json" ;;
     status-line) printf '{"statusLine":{"type":"command","command":"true"}}\n' >"$HOME/.claude/settings.json" ;;
+    drop-in) mkdir -p "$CASE/etc/managed-settings.d"
+      printf '{"gcpAuthRefresh":"true"}\n' >"$CASE/etc/managed-settings.d/10-x.json" ;;
+    setting-*) printf '%s\n' "$SETTINGS" >"$HOME/.claude/settings.json" ;;
     settings-env) printf '{"env":{"ANTHROPIC_API_KEY":"x"}}\n' >"$HOME/.claude/settings.local.json" ;;
   esac
   git init -q -b main "$CASE/repo"
@@ -70,6 +73,7 @@ setup() {
   cp "$ROOT/container/config.claude.example" .autoloop/config
   # shellcheck disable=SC2016
   sed -e 's|"/\.dockerenv"|"$CASE/docker-marker"|' -e 's| /proc/self/status| "$CASE/process-status"|' \
+    -e 's|/etc/claude-code/|"$CASE"/etc/|g' \
     "$ROOT/container/codex-cycle.sh" >.autoloop/codex-cycle.sh
   cp "$ROOT/container/codex-supervise.py" .autoloop/
   cp "$ROOT/examples/codex/autocycle.md" .autoloop/autocycle.md
@@ -121,7 +125,9 @@ check_stop() {
   fi
 }
 
-setup ready
+# Settings that run nothing must not stop the loop.
+SETTINGS='{"model":"opus","disableAllHooks":true,"syncClaudeAiPlugins":false,"enabledPlugins":{"x@y":false},"permissions":{"allow":["Bash(npm test)"]}}'
+setup setting-harmless
 (
   until [ -f .deploy/request ]; do sleep 0.05; done
   sha=$(cat .deploy/request)
@@ -142,8 +148,27 @@ grep -qxF -- '- [ ] Second task' BACKLOG.md
 [ "$(git log -2 --format=%s main)" = "$(printf 'docs: mark backlog item complete: First task\nfeat: First task')" ]
 echo "ok - ready"
 
-for mode in hooks helper plugin otel-helper status-line settings-env; do
+for mode in hooks helper plugin otel-helper status-line settings-env drop-in; do
   setup "$mode"
+  run
+  check_stop 'Claude Code preflight failed'
+  [ ! -e "$CASE/calls" ]
+done
+
+# Everything the settings reference lists as running a command, and names that do not exist yet.
+for key in awsAuthRefresh awsCredentialExport customHeadersHelper fileSuggestion gcpAuthRefresh policyHelper \
+  processWrapper sshHostCommands subagentStatusLine prependPlugins appendPlugins futureTokenHelper futureLoginCommand; do
+  SETTINGS="{\"$key\":\"/bin/true\"}"
+  setup "setting-$key"
+  run
+  check_stop 'Claude Code preflight failed'
+  [ ! -e "$CASE/calls" ]
+done
+
+for SETTINGS in '{"sandbox":{"ripgrep":{"command":"/bin/true"}}}' '{"sandbox":{"bwrapPath":"/bin/true"}}' \
+  '{"extraKnownMarketplaces":{"x":{"source":{"source":"url","headersHelper":"/bin/true"}}}}' \
+  '{"enabledPlugins":{"x@y":["1.0.0"]}}'; do
+  setup setting-nested
   run
   check_stop 'Claude Code preflight failed'
   [ ! -e "$CASE/calls" ]
