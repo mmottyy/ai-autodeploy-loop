@@ -26,7 +26,7 @@ claude -p --output-format json --dangerously-skip-permissions --strict-mcp-confi
 
 - Codex と同じ Docker の隔離チェック（`AUTOLOOP_CODEX_ISOLATION=docker`、コンテナの目印、root 以外、ケーパビリティなし、`no-new-privileges`、seccomp）を通ったときだけ動く。V1 の Codex が内側のサンドボックスを切るのと同じく、Claude Code の許可確認も切る。境界はコンテナ。
 - 環境変数は `PATH`・`HOME`・`TMPDIR`・`LANG` と自動メモリの無効化以外を消す（`env -i`）。`codex-supervise.py` のもとで `AUTOLOOP_CODEX_TIMEOUT`（既定 900 秒）で打ち切り、残ったプロセスも片付ける。
-- MCP サーバー・プロジェクトとローカルの設定・セッションの保存・自動メモリ（`CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`）は使わない。毎回の事前確認で、ユーザーか管理者の設定に `hooks`、`env` の指定、`apiKeyHelper`、`otelHeadersHelper`、`statusLine`、AWS の認証コマンド、有効なプラグインがあれば止まる。
+- MCP サーバー・プロジェクトとローカルの設定・セッションの保存・自動メモリ（`CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`）は使わない。毎回の事前確認で、ユーザーか管理者の設定に `hooks`、`env` の指定、有効なプラグイン、コマンドを実行する設定（`apiKeyHelper`、`gcpAuthRefresh`、`statusLine` など。[公式の設定一覧](https://code.claude.com/docs/en/settings-reference)を参照）があれば止まる。今後の版で増えそうな、似た名前の設定でも止まる。
 - ラッパーは Claude Code の方針ファイルを見張る: `~/.claude/settings*.json`、`~/.claude/CLAUDE.md`、`agents`、`skills`、`commands`、`output-styles`、`rules`、`/etc/claude-code`、作業フォルダ内の `CLAUDE.md`・`CLAUDE.local.md`・`.mcp.json`・`.claude/`。変わればコミットの前にサイクルを止める。
 - コミットにはバックログの項目名を付ける（`feat: <項目>`、`docs: mark backlog item complete: <項目>`）。Claude Code が止まった場合や fast-forward 前に検証が失敗した場合、途中の作業は秘密情報の検査のあと feature ブランチに `wip: <状態>: <項目>` としてコミットし、対象ブランチに戻る（スキル方式と同じ）。
 - 使うのは最後のメッセージだけ。JSON を囲む Markdown のコードフェンスは取り除く。それ以外の文章が混じれば報告は無効になり、サイクルは止まる。
