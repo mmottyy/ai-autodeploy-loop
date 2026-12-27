@@ -309,7 +309,7 @@ a clean remote-free workspace at that SHA and verify the configuration with `--c
 before restarting. Never run host Git in the agent workspace.
 
 Allow up to five minutes for rollback on interruption. Leave the in-progress marker intact.
-The next sync redeploys that SHA even if production HEAD already matches, so use a deploy
+If a later production commit already includes the recorded SHA and is on the upstream history, sync discards the obsolete record. Otherwise, the next sync redeploys that SHA even if production HEAD already matches, so use a deploy
 command safe to repeat. If upstream advanced further, sync stops after recovery. Sync again.
 
 Use after a reviewed squash merge changing only the root `BACKLOG.md`. No PR number

@@ -560,10 +560,8 @@ SYNC_REASONS = (
     "root refused",
     "wrong workspace branch",
     "cannot inspect workspace",
-    "cannot inspect workspace",
     "workspace has remotes",
     "uncommitted workspace changes",
-    "cannot inspect workspace",
     "unreleased workspace commits and upstream advanced; reconcile before retrying",
     "workspace history diverged",
     "cannot unpack backlog",
@@ -579,7 +577,9 @@ SYNC_REASONS = (
     "expected a regular backlog file",
     "production HEAD mismatch",
     "deployment recovered; rerun sync for newer upstream",
-    "deploy failed (the deploy command should have rolled back). Check journald",
+    "deploy failed; check the private sync log",
+    "the production commit is not an ancestor of the SHA",
+    "new external URLs require review",
     "could not fetch the branch from the remote",
     "gitleaks found a secret (or could not run). Nothing was pushed",
     "files outside the allowlist changed. Review, then deploy with --reviewed",
@@ -605,6 +605,10 @@ def stop_sync(proc):
         return
     try:
         os.killpg(proc.pid, signal.SIGTERM)
+        try:
+            print("autoloop: waiting up to 5 minutes for sync rollback", file=sys.stderr, flush=True)
+        except OSError:
+            pass  # A disconnected terminal must not interrupt rollback.
         proc.wait(timeout=300)
     except subprocess.TimeoutExpired:
         os.killpg(proc.pid, signal.SIGKILL)

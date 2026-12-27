@@ -125,6 +125,17 @@ class Labels(unittest.TestCase):
         self.assertEqual(send.call_args_list, [call(123, signal.SIGTERM), call(123, signal.SIGKILL)])
         self.assertEqual(proc.wait.call_args_list, [call(timeout=300), call()])
 
+    def test_sync_review_reasons(self):
+        mod = runpy.run_path(str(ROOT / "host/bin/launch.py"))
+        reasons = mod["SYNC_REASONS"]
+        self.assertEqual(len(reasons), len(set(reasons)))
+        for reason in ("the production commit is not an ancestor of the SHA",
+                       "new external URLs require review"):
+            with tempfile.TemporaryFile() as log:
+                message = "backlog sync stopped: " + reason
+                log.write(f"autodeploy[demo]: {message}\n".encode())
+                self.assertEqual(mod["sync_failure"](log, "demo"), message)
+
     def test_sync_does_not_print_tool_output(self):
         reason = runpy.run_path(str(ROOT / "host/bin/launch.py"))["sync_failure"]
         with tempfile.TemporaryFile() as log:

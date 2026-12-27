@@ -517,6 +517,15 @@ main() {
   # 3. What changed since the last deploy. Everything pushed is checked, not only the end result:
   #    every commit in PREV..SHA, so a file added and removed again on the way is seen too.
   PREV=$(git -C "$PROD" rev-parse HEAD 9>&-)
+  # A normal deployment may have passed an interrupted sync. Equality still
+  # needs a retry: the failed command itself may have moved production HEAD.
+  if [ "$MODE" = sync ] && [ "$retry" = yes ] && [ "$PREV" != "$SHA" ] &&
+    bgit merge-base --is-ancestor "$SHA" "$PREV" &&
+    bgit merge-base --is-ancestor "$PREV" "$upstream"; then
+    rm -- "$marker"
+    SHA=$upstream
+    retry=no
+  fi
   if ! bgit merge-base --is-ancestor "$PREV" "$SHA"; then
     finish needs-human "the production commit is not an ancestor of the SHA"
   fi
@@ -597,6 +606,9 @@ main() {
     if [ -n "$added" ]; then
       log "new external URLs:"
       printf '%s\n' "$added" | sed 's/^/  /'
+      if [ "$MODE" = sync ]; then
+        finish needs-human "new external URLs require review"
+      fi
       needs_review "new external URLs (http:// https://) appeared"
     fi
   fi
@@ -635,6 +647,9 @@ main() {
   # set -f stops glob expansion against file names in PROD, and shell syntax in it is never interpreted.
   # shellcheck disable=SC2086 # split into command and arguments on purpose
   if ! (set -f && cd "$PROD" && exec $DEPLOY_CMD "$SHA") 9>&-; then
+    if [ "$MODE" = sync ]; then
+      finish fail "deploy failed; check the private sync log"
+    fi
     finish fail "deploy failed (the deploy command should have rolled back). Check journald"
   fi
 
