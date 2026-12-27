@@ -6,8 +6,20 @@ An unattended loop that lets an AI coding agent pick a backlog item, implement i
 `main`, and **deploy it to production without a human in between** — with the dangerous parts (pushing,
 deploying, deciding what may go out) kept on the host, outside the agent's reach.
 
-It is a small set of POSIX shell scripts and systemd units, extracted from a real single-host setup
+It is a small set of POSIX shell scripts, systemd units and one Python launcher (standard library only), extracted from a real single-host setup
 (a dev container and production on the same small VM) where the whole chain has completed cycles with no human action.
+
+Once a project is set up and registered, one command on the host runs the loop in a fresh, isolated container:
+
+```sh
+./run.sh --list-projects                                # registered projects
+./run.sh --project myapp --agent codex --check          # check only: no container, no deploy
+./run.sh --project myapp --agent codex --cycles 1       # implement, verify and deploy one backlog item
+```
+
+New here? Read the [risks](#read-this-first-risks) first. Then [install the host side](#install-summary), prepare the
+dev container for [Codex](docs/codex.md) or [Claude Code](docs/claude.md), and
+[register the project](#several-projects---project).
 
 Choose Claude Code or OpenAI Codex CLI through `AUTOLOOP_CYCLE_CMD`. Codex uses `codex exec` and ChatGPT account
 sign-in. See [Codex setup on Oracle Linux 8/9 and OCI Ampere ARM64](docs/codex.md) or the [Japanese guide](docs/codex.ja.md).
@@ -38,7 +50,9 @@ and the agent only edits files: set `AUTOLOOP_AGENT=claude` ([guide](docs/claude
 
 ### How to stop it
 
-- Loop (in the container): `Ctrl+C` in its terminal. It also stops by itself on any failure, `needs-human`, or `MAX_CYCLES`.
+- Loop: `Ctrl+C` in the terminal where you started it: on the host for `run.sh` (it also removes its container), or in the
+  container for `autoloop.sh`. The loop also stops by itself on any failure, `needs-human`, or the cycle limit.
+  A deploy request that was already written is still handled by the host.
 - Host (stops all deploys for the project, including requests already written):
   ```
   systemctl --user disable --now autodeploy@myapp.path autodeploy@myapp.timer
@@ -58,6 +72,9 @@ and the agent only edits files: set `AUTOLOOP_AGENT=claude` ([guide](docs/claude
 ---
 
 ## What it does
+
+The loop always runs in the dev container. Start it from the host with `run.sh`, which creates that container, checks its
+isolation and the login, and removes it afterwards. Or run `autoloop.sh` yourself in a container you manage.
 
 ```
  dev container (agent; no docker.sock, no git credentials)        host (systemd --user)
@@ -143,8 +160,9 @@ only after its own verification passes.
 | gitleaks | **v8.30.1** (pinned as `GITLEAKS_IMAGE`; the version these scripts were used with) | the host scans the history before every push; the container's verify script runs `gitleaks git` too |
 | Docker | Docker Engine with **BuildKit** (default since 23.0) and **Compose v2** (`docker compose`) | `RUN --network=none` in the Dockerfile needs BuildKit; the example deploy uses `docker compose`; gitleaks runs as `docker run` |
 | Podman (instead of Docker) | not tested | set `GITLEAKS_CMD` (a wrapper called as `GITLEAKS_CMD <bare repo> <SHA>`) and `PRUNE_CMD` (e.g. `podman image prune -f`), use `podman compose` in your deploy command, and check that your podman/buildah version honors `RUN --network=none` |
+| `run.sh` (optional) | Python **3.9+** on the host, Docker Engine **29** at `/var/run/docker.sock` | only for starting the loop from the host. No Python packages are needed |
 | other host tools | `flock` (util-linux), `jq` is not needed on the host | |
-| dev container | the agent CLI, git, `jq`, gitleaks (same version), node 18+ for the QA example | the loop and its tests use `jq`; the tests ran with git 2.39.5 and node 22 |
+| dev container | the agent CLI, git, `jq`, `flock`, gitleaks (same version), node 18+ for the QA example. `python3` for `run.sh` and the Codex/Claude wrapper | the loop and its tests use `jq`; the tests ran with git 2.39.5 and node 22 |
 
 - The workspace is bind-mounted from the host with the same uid as the host user. **No docker socket and no git
   credentials** inside the container.
@@ -175,8 +193,9 @@ systemctl --user daemon-reload
 systemctl --user enable --now autodeploy@$N.path autodeploy@$N.timer
 ```
 
-In the dev container: put `.autoloop/config` and `.autoloop/verify.sh` in the project, then run
-`MAX_CYCLES=1 container/autoloop.sh` inside tmux ([docs/container.md](docs/container.md)).
+Then put `.autoloop/config` and `.autoloop/verify.sh` in the project and start with one cycle: from the host with
+`run.sh` (next section), or in the dev container with `MAX_CYCLES=1 container/autoloop.sh` inside tmux
+([docs/container.md](docs/container.md)).
 
 ## Start a guarded loop from the host
 
@@ -225,6 +244,10 @@ the second variable for Claude). Both must have `container_file_t` and the
 same private pair, e.g. `s0:c100,c200`. The launcher reads the labels and
 passes that level using `--security-opt label=level:s0:c100,c200`. It never
 relabels either mount. On mismatch stop and review the original provisioning.
+
+**Run it inside tmux.** Closing the SSH session stops the loop. Nothing is printed between `starting <agent>` and the end.
+To follow a run, use `tail -f` on the private log whose path is printed. `--timeout` covers all cycles together, so raise
+it along with `--cycles`: one cycle can take 900 s for the agent and 1200 s for the deploy result, plus the verification.
 
 The launcher locks both directories and checks isolation and login in a fresh
 container. Defaults are one cycle and 3600 seconds before cleanup. The console
@@ -354,8 +377,10 @@ Loop: `.autoloop/config` in the repository (or `AUTOLOOP_CONFIG`; see `container
 | `AUTOLOOP_GUARD_CLAUDE_JSON` | | also compare permission keys of `~/.claude.json` (default `yes`) |
 | `AUTOLOOP_GUARD_CODEX` | | use the wrapper mode (`codex-cycle.sh`): watch the agent's policy inputs and use fixed loop diagnostics (default `no`, enabled in the Codex and Claude wrapper examples) |
 | `AUTOLOOP_AGENT` | | agent for the wrapper mode: `codex` (default) or `claude` |
+| `AUTOLOOP_CODEX_ISOLATION` | wrapper mode | must be `docker`: confirms that the wrapper runs only in the isolated container (both agents) |
+| `AUTOLOOP_CODEX_TIMEOUT` | | wrapper mode: seconds for one agent run, for both agents (default 900) |
 | `AUTOLOOP_NAME` / `AUTOLOOP_BRANCH` | | name used in messages / branch (default `main`) |
-| `MAX_CYCLES` `RESULT_TIMEOUT` `POLL` | | environment variables (or `AUTOLOOP_*` in the config): 5 cycles, 1200 s, 10 s |
+| `MAX_CYCLES` `RESULT_TIMEOUT` `POLL` | | environment variables (or `AUTOLOOP_*` in the config): 5 cycles, 1200 s, 10 s. With `run.sh`, `--cycles` sets the number of cycles; set the other two in the config |
 
 The config file and `autoloop.sh` itself are always watched, whatever the lists say.
 

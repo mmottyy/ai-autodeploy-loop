@@ -19,6 +19,9 @@ The container is where the agent works. Treat it as untrusted.
 
 ## Running it
 
+The simplest way is `./run.sh` on the host, which creates and removes an isolated container for you
+([README](../README.md#start-a-guarded-loop-from-the-host)). To run the loop in a container you manage:
+
 ```
 tmux new -s autoloop
 container/autoloop.sh                  # up to 5 cycles by default
