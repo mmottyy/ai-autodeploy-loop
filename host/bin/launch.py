@@ -105,11 +105,13 @@ def validate(work, state):
 # These snippets run only inside the disposable container. Keep the group ID
 # out of both persistent mounts and never signal a host process by that ID.
 RUN_LOOP = """
-import os
+import os, signal
 if os.getpgrp() != os.getpid():
     os.setsid()
 with open('/tmp/autoloop.pgid', 'x') as pid:
     pid.write(str(os.getpid()))
+signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
 os.execlp('sh', 'sh', '.autoloop/autoloop.sh')
 """
 TERM_LOOP = """

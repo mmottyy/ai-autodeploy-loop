@@ -174,6 +174,15 @@ exit "${RESULT:-0}"
         self.assertNotIn("secret-marker", output)
         return output
 
+    def test_loop_restores_signals(self):
+        (self.control / "autoloop.sh").write_text('cat /proc/$$/status > "$HOME/status"\n')
+        self.expect(0)
+        status = (self.home / "status").read_text().splitlines()
+        ignored = int(next(row.split()[1] for row in status if row.startswith("SigIgn:")), 16)
+        for sig in (signal.SIGPIPE, signal.SIGXFSZ):
+            with self.subTest(signal=sig):
+                self.assertEqual(ignored & (1 << (sig - 1)), 0)
+
     def test_agents(self):
         for agent in ("claude", "codex"):
             self.configure(agent)
