@@ -429,6 +429,15 @@ class Projects(Fixture):
         self.assertFalse((self.base / "sourced").exists())
         return done.returncode, done.stdout
 
+    def test_sync_requires_matched_project_launch(self):
+        for extra in ([], ["--project", "myapp", "--check"], ["--list-projects"]):
+            code, _ = self.cli("--agent", "codex", "--sync-backlog", *extra)
+            self.assertEqual(code, 2)
+        code, output = self.cli("--agent", "codex", "--project", "myapp", "--sync-backlog")
+        self.assertEqual(code, 1, output)
+        self.assertIn("matching deployment", output)
+        self.assertFalse(self.log.exists())
+
     def start(self, project, agent="codex"):
         return self.cli("--project", project, "--agent", agent, "--cycles", "3", "--timeout", "20")
 
@@ -657,6 +666,16 @@ class Projects(Fixture):
         # Either allowed name is enough.
         self.deploy("myapp-codex", self.config["myapp"]["codex"]["workspace"])
         self.accept("PASS\n")
+
+    def test_sync_uses_matching_service_before_agent(self):
+        self.deploy("myapp-codex", self.config["myapp"]["codex"]["workspace"])
+        path = self.host / ".config/autodeploy/myapp-codex.conf"
+        path.write_text(path.read_text().splitlines()[0] + f"\ntouch {self.base}/matched\nexit 42\n")
+        code, output = self.cli("--agent", "codex", "--project", "myapp", "--sync-backlog")
+        self.assertEqual(code, 1, output)
+        self.assertIn("backlog sync failed", output)
+        self.assertTrue((self.base / "matched").exists())
+        self.assertFalse(self.log.exists())
 
     def test_deploy_service_per_agent(self):
         self.deploy("myapp", self.config["myapp"]["codex"]["workspace"])

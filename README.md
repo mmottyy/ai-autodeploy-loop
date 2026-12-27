@@ -202,7 +202,7 @@ Then put `.autoloop/config` and `.autoloop/verify.sh` in the project and start w
 Run `./run.sh` from a trusted, separate checkout on a Linux host (Python 3.9+,
 local Docker Engine 29 at `/var/run/docker.sock`, non-root user with Docker access).
 The host deployment service must already be set up. A successful cycle can
-trigger its normal push and deployment. The launcher never pushes or deploys.
+trigger its normal push and deployment. The default launch does not push or deploy directly.
 
 Prepare a reviewed local image and a clean, standalone development clone without
 Git remotes following [Codex](docs/codex.md) or [Claude Code](docs/claude.md).
@@ -293,11 +293,34 @@ install -m 600 host/config/project.example.json ~/.config/autoloop/projects/myap
   also partly (a parent or child directory), is refused. One broken file therefore stops every `--project` start
   until it is fixed. `--list-projects` shows which one it is.
 
+#### Sync a merged backlog before launching
+
+```sh
+./run.sh --project myapp --agent codex --sync-backlog --cycles 3
+```
+
+Use after a reviewed squash merge changing only the root `BACKLOG.md`. No PR number
+or SHA is required. **This can deploy before agent authentication.** Ordinary launches
+skip sync. The flag requires a matching project deployment and excludes `--check`.
+
+Under the service lock the trusted checkout's deploy helper sources the matched host
+configuration and fetches the configured branch from the bare repository's remote.
+Every intervening commit must be linear and touch only the backlog. The resulting file
+must be a regular non-executable file. Path, URL and secret checks still apply.
+Sync never pushes. A pending request, dirty checkout, divergence or other changes stop launch.
+
+The development image needs Git and flock, and the workspace needs an existing `.deploy`.
+An offline disposable container without the agent HOME receives a Git pack and fast-forwards
+the development clone. For new commits the helper runs `DEPLOY_CMD` and requires production
+HEAD to match the fetched SHA. If both clones are current there is no redeploy. A failed
+deploy can leave development ahead. Inspect production and the separate private sync log,
+fix the cause and retry the same command if the remote tip is unchanged.
+
 #### Which deploy service receives the request
 
 There is no deploy setting in the JSON file, so nothing has to be kept in sync. The loop writes its request into the
 workspace, and the service whose `REPO` is that workspace deploys it. The launcher reads `REPO` from
-`~/.config/autodeploy/*.conf` as text (it never runs those files) and stops if the workspace belongs to a service
+`~/.config/autodeploy/*.conf` as text during matching and stops if the workspace belongs to a service
 other than `<project>` or `<project>-<agent>`, or to several services. It also stops if the services with those names
 use another workspace, because nothing would answer the request. It understands plain values such as
 `REPO=/srv/dev/myapp` or `REPO=$HOME/myapp-dev`. If there is no service with those names, or its `REPO` is written in

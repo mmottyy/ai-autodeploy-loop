@@ -84,7 +84,11 @@ def arguments():
     parser.add_argument("--list-projects", action="store_true", help="list projects and exit")
     parser.add_argument("--timeout", type=int, default=3600, help="overall seconds")
     parser.add_argument("--cycles", type=int, default=1)
+    parser.add_argument("--sync-backlog", action="store_true",
+                        help="fast-forward merged BACKLOG.md changes and deploy before launch")
     args = parser.parse_args()
+    if args.sync_backlog and (not args.project or args.check or args.list_projects):
+        parser.error("--sync-backlog requires a project launch")
     if args.list_projects:
         if args.agent or args.project is not None or args.check:
             parser.error("--list-projects takes no agent, project or check")
@@ -303,7 +307,7 @@ def static_repo(text):
 def check_deployment(project, agent, work):
     """Compare with the host deploy configs, so that no second copy of REPO is needed.
 
-    True: the service of this project watches the workspace. False: could not tell
+    Service name: the service of this project watches the workspace. False: could not tell
     (no config, or one that is not a plain assignment). A known mismatch is a Failure:
     nobody would handle the requests, and the loop would only notice after the work.
     """
@@ -329,7 +333,7 @@ def check_deployment(project, agent, work):
     if watching:
         if watching[0] not in expected:
             raise Failure(f"this workspace belongs to deploy service {watching[0]}, not to {project}")
-        return True
+        return watching[0]
     known = [name for name in expected if name in repos]
     if known and all(repos[name] for name in known):
         raise Failure("no deploy service would handle requests from this workspace "
@@ -553,7 +557,10 @@ def launch(args):
     work, state, image = target.work, target.state, target.image
     if target.project is not None:
         print(f"autoloop: project {target.project}", flush=True)
-        if not check_deployment(target.project, args.agent, work):
+        service = check_deployment(target.project, args.agent, work)
+        if not service:
+            if args.sync_backlog:
+                raise Failure("backlog sync requires a matching deployment")
             print("autoloop: note: no deploy config could be matched to this workspace", flush=True)
     deadline = time.monotonic() + args.timeout
 
@@ -597,6 +604,28 @@ def launch(args):
         mounts = {"/workspace": str(work), home: str(state)}
         security = json.loads(docker("info", "--format", "{{json .SecurityOptions}}", capture=True))
         flags = selinux_flags(security, locks)
+        if args.sync_backlog:
+            print("autoloop: syncing backlog before launch", flush=True)
+            helper = Path(__file__).with_name("autodeploy.sh")
+            level = flags[-1] if flags else "none"
+            # The trusted deploy helper owns its service lock and host configuration.
+            # Never forward raw remote, deploy or workspace output to the terminal.
+            env = {k: v for k, v in os.environ.items()
+                   if not k.startswith(("GIT_", "DOCKER_", "AUTOLOOP_")) and k != "APP_WORKSPACE"}
+            with private_log(work, state) as log:
+                with subprocess.Popen(["sh", helper, service, "--sync-backlog",
+                                       work, image, level], env=env, stdin=subprocess.DEVNULL,
+                                      stdout=log, stderr=subprocess.STDOUT,
+                                      start_new_session=True) as proc:
+                    try:
+                        code = proc.wait(timeout=max(0, deadline - time.monotonic()))
+                    except BaseException:
+                        if proc.poll() is None:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        raise
+                if code:
+                    raise Failure("backlog sync failed; inspect the private log before retrying")
+            print("autoloop: backlog synced", flush=True)
         run_id = uuid.uuid4().hex
         flags += ["--label", f"autoloop.run={run_id}", "--label", f"autoloop.agent={args.agent}"]
         if target.project is not None:
@@ -678,7 +707,7 @@ if __name__ == "__main__":
         print(f"autoloop: {error} (exit {error.code})", file=sys.stderr)
         sys.exit(error.code)
     except subprocess.TimeoutExpired:
-        print("autoloop: Docker operation timed out", file=sys.stderr)
+        print("autoloop: operation timed out", file=sys.stderr)
         sys.exit(124)
     except (OSError, ValueError, KeyError, TypeError):
         sys.exit("autoloop: check Docker, paths and inspect data")

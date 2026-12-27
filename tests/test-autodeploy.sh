@@ -785,6 +785,66 @@ run
 check "planted hooks: the deploy still ends ok" test "$(status_of "$sha")" = ok
 check "planted hooks: no hook or config command from the workspace ran" test -z "$(find "$T" -maxdepth 1 -name 'pwned-*')"
 
+# Run the isolated shell against disposable repositories with Docker stubbed.
+setup
+git -C "$T/work" remote remove origin
+echo '.deploy/' >>"$T/work/.git/info/exclude"
+echo 'deploy/' >>"$T/prod/.git/info/exclude"
+mkdir "$T/bin"
+cat >"$T/bin/docker" <<'STUB'
+#!/bin/sh
+set -eu
+case " $* " in
+  *" --network=none "*" --security-opt label=level:s0:c1,c2 "*" --entrypoint /bin/sh "*) ;;
+  *) exit 2 ;;
+esac
+while [ "$1" != --entrypoint ]; do shift; done
+shift 3
+cd "$TEST_WORK"
+exec sh "$@"
+STUB
+chmod +x "$T/bin/docker"
+export TEST_WORK="$T/work"
+sync_test() {
+  PATH="$T/bin:$PATH" sh "$SCRIPT" test --sync-backlog "$T/work" image label=level:s0:c1,c2
+}
+conf 'DEPLOY_CMD="sh deploy/release.sh"'
+cat >"$T/prod/deploy/release.sh" <<'STUB'
+set -eu
+test "${DEPLOY_EXIT:-0}" = 0
+git fetch -q origin main
+git checkout -q --detach "$1"
+echo "$1" >>../calls
+STUB
+git clone -q "$T/origin.git" "$T/pr"
+echo task >"$T/pr/BACKLOG.md"
+git -C "$T/pr" add .
+git -C "$T/pr" commit -qm backlog
+git -C "$T/pr" push -q origin main
+new=$(git -C "$T/pr" rev-parse HEAD)
+old=$(git -C "$T/work" rev-parse HEAD)
+echo "$old" >"$T/work/.deploy/request"
+if sync_test; then exit 1; fi
+touch "$T/work/.deploy/result-$old"
+if GL_EXIT=1 sync_test; then exit 1; fi
+touch "$T/work/local"
+if sync_test; then exit 1; fi
+rm "$T/work/local"
+check "sync: pending, secrets or dirty tree block updates" test "$(git -C "$T/work" rev-parse HEAD)" = "$old"
+if DEPLOY_EXIT=1 sync_test; then exit 1; fi
+check "sync: fast-forward survives deploy failure" test "$(git -C "$T/work" rev-parse HEAD)" = "$new"
+sync_test
+sync_test
+check "sync: retry deploys only once" test "$(cat "$T/calls")" = "$new"
+check "sync: no request written" test "$(cat "$T/work/.deploy/request")" = "$old"
+check "sync: no result written" test ! -e "$T/work/.deploy/result-$new"
+echo change >>"$T/pr/README.md"
+git -C "$T/pr" add .
+git -C "$T/pr" commit -qm other
+git -C "$T/pr" push -q origin main
+if sync_test; then exit 1; fi
+check "sync: even allowed non-backlog files stop" test "$(git -C "$T/work" rev-parse HEAD)" = "$new"
+
 # The only git operation on the workspace is a file:// fetch
 check "static: no git -C \"\$REPO\"" sh -c "! grep -nE 'git[^#]*-C *\"?\\\$\\{?REPO' '$SCRIPT'"
 check "static: \$REPO is never used with --git-dir, --work-tree or cd" sh -c "! grep -nE '(--git-dir|--work-tree|GIT_DIR|GIT_WORK_TREE)=\"?\\\$\\{?REPO|cd +\"?\\\$\\{?REPO' '$SCRIPT'"

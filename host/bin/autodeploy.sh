@@ -34,7 +34,7 @@ SHA=""
 PREV=""
 DONE=0
 NAME=""
-MODE=request # request | dry-run | reviewed
+MODE=request # request | dry-run | reviewed | sync
 
 log() {
   echo "autodeploy${NAME:+[$NAME]}: $*"
@@ -264,6 +264,10 @@ write_result() {
 }
 
 finish() {
+  if [ "$MODE" = sync ]; then
+    log "backlog sync stopped: $2"
+    exit 1
+  fi
   if [ "$MODE" = dry-run ]; then
     # Never write a result for a real request in dry-run (it would mark the SHA as done forever)
     DONE=1
@@ -328,6 +332,40 @@ list_urls() { # list_urls <rev> <output file>
   rm -f "$2.raw"
 }
 
+# Only the launcher invokes this mode, holding the workspace and profile locks.
+# Feed the pack to a separate offline container without the agent HOME.
+sync_workspace() (
+  pack=$(mktemp "$STATE_DIR/pack.XXXXXXXX")
+  trap 'rm -f -- "$pack"' EXIT
+  printf '%s\n' "$PREV..$SHA" | bgit pack-objects --revs --stdout >"$pack"
+  set --
+  if [ "$level" != none ]; then
+    set -- --security-opt "$level"
+  fi
+  # shellcheck disable=SC2016 # positional arguments belong to the isolated shell
+  docker --host unix:///var/run/docker.sock run --rm -i --pull=never --network=none \
+    --read-only --tmpfs /tmp --cap-drop=ALL --security-opt=no-new-privileges "$@" \
+    --user "$(id -u):$(id -g)" -w /workspace --env HOME=/tmp \
+    --mount "type=bind,src=$REPO,dst=/workspace,bind-recursive=disabled" \
+    --entrypoint /bin/sh "$image" -ec '
+      test ! -L .deploy && test -d .deploy || exit 1
+      test ! -L .deploy/.codex-loop.lock
+      exec 8>>.deploy/.codex-loop.lock
+      flock -n 8
+      test "$(id -u)" != 0
+      test "$(git branch --show-current)" = "$1"
+      remotes=$(git remote)
+      changes=$(git status --porcelain)
+      test -z "$remotes"
+      test -z "$changes"
+      head=$(git rev-parse HEAD)
+      case "$head" in "$2"|"$3") ;; *) exit 1 ;; esac
+      git unpack-objects -q
+      git -c core.hooksPath=/dev/null merge --ff-only "$3"
+      test "$(git rev-parse HEAD)" = "$3"
+    ' sync "$BRANCH" "$PREV" "$SHA" <"$pack" 9>&-
+)
+
 main() {
   NAME=${1:-}
   case $NAME in
@@ -335,6 +373,13 @@ main() {
   esac
   shift
   case ${1:-} in
+    --sync-backlog)
+      [ "$#" -eq 4 ] || usage
+      MODE=sync
+      workspace=$2
+      image=$3
+      level=$4
+      ;;
     --dry-run) MODE=dry-run ;;
     --reviewed)
       MODE=reviewed
@@ -350,6 +395,7 @@ main() {
   chmod 700 "$STATE_DIR"
   exec 9>"$STATE_DIR/lock"
   if ! flock -n 9; then
+    [ "$MODE" != sync ] || finish fail "deployment busy"
     log "another autodeploy is running; nothing to do"
     exit 0
   fi
@@ -357,7 +403,20 @@ main() {
   # Forget attempt counters of old SHAs
   find "$STATE_DIR" -maxdepth 1 -name 'attempts-*' -mtime +30 -exec rm -f {} + 2>/dev/null || true
 
-  if [ "$MODE" != reviewed ]; then
+  if [ "$MODE" = sync ]; then
+    [ "$REPO" = "$workspace" ] || finish fail "workspace mismatch"
+    changes=$(git -C "$PROD" status --porcelain)
+    [ -z "$changes" ] || finish fail "dirty production checkout"
+    # Never acknowledge, archive or displace a pending deployment.
+    if [ -L "$REQ_DIR" ] || [ -L "$REQ" ]; then
+      finish fail "unexpected request link"
+    fi
+    if [ -e "$REQ" ]; then
+      pending=$(read_request)
+      is_sha "$pending" && [ -f "$REQ_DIR/result-$pending" ] &&
+        [ ! -L "$REQ_DIR/result-$pending" ] || finish fail "pending request"
+    fi
+  elif [ "$MODE" != reviewed ]; then
     line=$(read_request)
     if ! is_sha "$line"; then
       log "request is not a 40-digit lowercase hex SHA; ignoring it"
@@ -369,46 +428,49 @@ main() {
       exit 0
     fi
   fi
-  trap on_exit EXIT
-  # dash does not run the EXIT trap when killed by a signal, so turn signals into exit
-  trap 'exit 143' TERM INT HUP
-  log "start: $SHA ($MODE)"
+  if [ "$MODE" != sync ]; then
+    trap on_exit EXIT
+    # dash does not run the EXIT trap when killed by a signal, so turn signals into exit
+    trap 'exit 143' TERM INT HUP
+    log "start: $SHA ($MODE)"
 
-  if [ ! -d "$BARE" ]; then
-    finish fail "the host-only bare repository does not exist. Check the installation steps"
-  fi
-
-  # 1. Take the workspace branch (fetch only; never run git inside the workspace).
-  # First, so that a made-up SHA costs one local fetch: no attempt counter, no remote access.
-  # Refuse a workspace whose object store borrows objects from elsewhere (alternates could pull other
-  # repositories' objects on this host into what we push). Checked with test(1), not with git.
-  if [ -L "$REPO/.git" ] || [ ! -d "$REPO/.git" ] || [ -e "$REPO/.git/objects/info/alternates" ] ||
-    [ -L "$REPO/.git/objects/info/alternates" ] || [ -L "$REPO/.git/objects" ]; then
-    finish fail "the workspace .git is not a plain directory, or it uses alternates. A human should check"
-  fi
-  if ! bgit -c fetch.fsckObjects=true fetch --quiet --no-tags --no-recurse-submodules "file://$REPO" "+refs/heads/$BRANCH:$WS_REF"; then
-    finish fail "could not fetch the workspace branch"
-  fi
-  head_sha=$(bgit rev-parse --verify --quiet "$WS_REF^{commit}" || true)
-  if [ "$head_sha" != "$SHA" ]; then
-    log "the workspace branch head is $head_sha"
-    finish fail "the SHA is not the head of the workspace branch"
-  fi
-
-  # Rate limit and attempt counter (requests only; dry-run and --reviewed are run by a human)
-  if [ "$MODE" = request ]; then
-    last=$STATE_DIR/last-attempt
-    if [ "$MIN_INTERVAL" -gt 0 ] && [ -f "$last" ]; then
-      age=$(($(date +%s) - $(stat -c %Y "$last")))
-      if [ "$age" -lt "$MIN_INTERVAL" ]; then
-        # No result: the request stays, and the timer picks it up later
-        DONE=1
-        log "the previous attempt was ${age}s ago (MIN_INTERVAL=$MIN_INTERVAL); leaving the request for later"
-        exit 0
-      fi
+    if [ ! -d "$BARE" ]; then
+      finish fail "the host-only bare repository does not exist. Check the installation steps"
     fi
-    count_attempt
-    touch "$last"
+
+    # 1. Take the workspace branch (fetch only; never run git inside the workspace).
+    # First, so that a made-up SHA costs one local fetch: no attempt counter, no remote access.
+    # Refuse a workspace whose object store borrows objects from elsewhere (alternates could pull other
+    # repositories' objects on this host into what we push). Checked with test(1), not with git.
+    if [ -L "$REPO/.git" ] || [ ! -d "$REPO/.git" ] || [ -e "$REPO/.git/objects/info/alternates" ] ||
+      [ -L "$REPO/.git/objects/info/alternates" ] || [ -L "$REPO/.git/objects" ]; then
+      finish fail "the workspace .git is not a plain directory, or it uses alternates. A human should check"
+    fi
+    if ! bgit -c fetch.fsckObjects=true fetch --quiet --no-tags --no-recurse-submodules "file://$REPO" "+refs/heads/$BRANCH:$WS_REF"; then
+      finish fail "could not fetch the workspace branch"
+    fi
+    head_sha=$(bgit rev-parse --verify --quiet "$WS_REF^{commit}" || true)
+    if [ "$head_sha" != "$SHA" ]; then
+      log "the workspace branch head is $head_sha"
+      finish fail "the SHA is not the head of the workspace branch"
+    fi
+
+    # Rate limit and attempt counter (requests only; dry-run and --reviewed are run by a human)
+    if [ "$MODE" = request ]; then
+      last=$STATE_DIR/last-attempt
+      if [ "$MIN_INTERVAL" -gt 0 ] && [ -f "$last" ]; then
+        age=$(($(date +%s) - $(stat -c %Y "$last")))
+        if [ "$age" -lt "$MIN_INTERVAL" ]; then
+          # No result: the request stays, and the timer picks it up later
+          DONE=1
+          log "the previous attempt was ${age}s ago (MIN_INTERVAL=$MIN_INTERVAL); leaving the request for later"
+          exit 0
+        fi
+      fi
+      count_attempt
+      touch "$last"
+    fi
+
   fi
 
   # 0. Free disk space (before building; a human cleans up if it is low)
@@ -424,7 +486,10 @@ main() {
   if ! bgit fetch --quiet --no-tags "$REMOTE" "+refs/heads/$BRANCH:$UP_REF"; then
     finish fail "could not fetch the branch from the remote"
   fi
-  if ! bgit merge-base --is-ancestor "$UP_REF" "$SHA"; then
+  if [ "$MODE" = sync ]; then
+    SHA=$(bgit rev-parse --verify "$UP_REF^{commit}")
+    is_sha "$SHA" || finish fail "invalid upstream commit"
+  elif ! bgit merge-base --is-ancestor "$UP_REF" "$SHA"; then
     finish needs-human "the remote branch has commits we do not have. Merge them in, then deploy by hand"
   fi
 
@@ -485,6 +550,19 @@ main() {
     needs_review "files outside the allowlist changed"
   fi
 
+  if [ "$MODE" = sync ]; then
+    if [ "$PREV" = "$SHA" ]; then
+      sync_workspace
+      exit 0
+    fi
+    [ "$names" = BACKLOG.md ] || finish fail "expected only BACKLOG.md"
+    entry=$(bgit ls-tree "$SHA" -- BACKLOG.md)
+    case $entry in
+      "100644 blob "*) ;;
+      *) finish fail "expected a regular backlog file" ;;
+    esac
+  fi
+
   # 4. No new external URLs (only under URL_CHECK_PATHS)
   if [ -n "$URL_CHECK_PATHS" ]; then
     u_old=$STATE_DIR/urls-prev
@@ -521,7 +599,9 @@ main() {
   fi
 
   # 6. Push (an explicit SHA, never a force push)
-  if ! bgit push --quiet "$REMOTE" "$SHA:refs/heads/$BRANCH"; then
+  if [ "$MODE" = sync ]; then
+    sync_workspace
+  elif ! bgit push --quiet "$REMOTE" "$SHA:refs/heads/$BRANCH"; then
     finish fail "push failed"
   fi
 
@@ -531,6 +611,12 @@ main() {
   # shellcheck disable=SC2086 # split into command and arguments on purpose
   if ! (set -f && cd "$PROD" && exec $DEPLOY_CMD "$SHA") 9>&-; then
     finish fail "deploy failed (the deploy command should have rolled back). Check journald"
+  fi
+
+  if [ "$MODE" = sync ]; then
+    [ "$(git -C "$PROD" rev-parse HEAD)" = "$SHA" ] || finish fail "production HEAD mismatch"
+    log "backlog synced at $SHA"
+    exit 0
   fi
 
   # 8. Write the ok result first, then prune old build cache (a slow or failing prune keeps the result ok)
