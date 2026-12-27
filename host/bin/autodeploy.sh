@@ -226,26 +226,41 @@ bgit() {
   git --git-dir="$BARE" "$@" 9>&-
 }
 
+result_paths_ok() {
+  [ ! -L "$REQ_DIR" ] && [ -d "$REQ_DIR" ] && [ ! -L "$final" ] && [ ! -d "$final" ]
+}
+
 # Write .deploy/result-<SHA>. status: ok | fail | needs-human. reason: fixed text and numbers only
 write_result() {
   status=$1
   reason=$2
   DONE=1
   log "result: $status ($reason) sha=$SHA prev=$PREV"
-  tmp=$(mktemp "$STATE_DIR/result.XXXXXX")
-  printf '{"sha":"%s","status":"%s","reason":"%s","prev":"%s","finished_at":"%s"}\n' \
-    "$SHA" "$status" "$reason" "$PREV" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$tmp"
-  chmod 644 "$tmp"
-  # Check again right before writing: .deploy or the result may have been swapped for a link or a directory
-  if [ -L "$REQ_DIR" ] || [ ! -d "$REQ_DIR" ] || [ -L "$REQ_DIR/result-$SHA" ] || [ -d "$REQ_DIR/result-$SHA" ]; then
-    log "the result location looks wrong; not writing it (see the line above in journald)"
-    rm -f "$tmp"
-    return 0
+  tmp=$(mktemp "$STATE_DIR/result.XXXXXXXXXX") || return 1
+  staged=$REQ_DIR/.${tmp##*/}
+  final=$REQ_DIR/result-$SHA
+  # Complete the JSON on the host. Never open an agent-controlled path for writing
+  # via redirection, even if we reserved the name with mktemp a moment earlier.
+  if ! printf '{"sha":"%s","status":"%s","reason":"%s","prev":"%s","finished_at":"%s"}\n' \
+    "$SHA" "$status" "$reason" "$PREV" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$tmp" ||
+    ! chmod 644 "$tmp"; then
+    rm -f -- "$tmp"
+    log "could not prepare the result"
+    return 1
   fi
-  mv -fT "$tmp" "$REQ_DIR/result-$SHA" || {
+  # Create a fresh inode under .deploy for its SELinux label, then rename locally.
+  # Unlink a substituted destination before copying, never follow it.
+  if ! result_paths_ok; then
+    log "the result location looks wrong; not writing it (see the line above in journald)"
+  elif ! (umask 022 && cp -T --remove-destination -- "$tmp" "$staged") ||
+       ! result_paths_ok || [ -L "$staged" ] || [ ! -f "$staged" ] ||
+       ! mv -fT -- "$staged" "$final"; then
     log "could not write the result"
-    rm -f "$tmp"
-  }
+    if [ ! -L "$REQ_DIR" ] && [ -d "$REQ_DIR" ]; then
+      rm -f -- "$staged"
+    fi
+  fi
+  rm -f -- "$tmp"
 }
 
 finish() {

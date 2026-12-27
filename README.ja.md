@@ -104,7 +104,8 @@ request はループが自分で検証を通してから書く。
 - **無人の QA では、決まったコマンドだけを使う。** その場でシェルを組ませる（ヒアドキュメント、curl での待ち、即席のブラウザのスクリプト）と、
   許可の確認で止まるか、広い許可が要る。引数を検査する決まったスクリプトを1つだけ許可し（`examples/qa/qa-screenshot.js`）、それを見張る。
 - **小さく、地味な部品で作る。** POSIX `sh`・`git`・`jq`・`flock`・systemd のユーザーユニット。
-  結果は一時ファイルに書き、`.deploy` がシンボリックリンクに差し替えられていないかを確かめ直してから `mv -T` で置く。
+  ホスト側で完成した結果を `.deploy` 内に新規コピーして SELinux ラベルを引き継ぐ。
+  公開前に `.deploy` がシンボリックリンクに差し替えられていないかを確かめ直し、同じディレクトリ内で名前を変更して公開する。
   request はタイムアウト付きで読み（FIFO 対策）、小文字の16進数40桁だけを受け付ける。同じ SHA は `MAX_ATTEMPTS` 回までしか試さない。
 
 ## 構成
@@ -185,7 +186,7 @@ tmux の中で `MAX_CYCLES=1 container/autoloop.sh` から始める（[docs/cont
 | `DISK_PATH` | | 空き容量を見る場所（既定 `/`） |
 | `MAX_ATTEMPTS` | | 同じ SHA を試す回数（既定2） |
 | `MIN_INTERVAL` | | デプロイを試す最小の間隔（秒。既定60。早すぎる request は、timer が拾うまで待つ） |
-| `STATE_DIR` | | ロックと一時ファイル（既定 `~/.local/state/autodeploy/<名前>`。`REPO` と同じファイルシステムにする） |
+| `STATE_DIR` | | ロックと一時ファイル（既定 `~/.local/state/autodeploy/<名前>`。`REPO` と別のファイルシステムでも可） |
 | `PRUNE_CMD` | | 成功後の掃除（既定 `docker builder prune -f --filter until=72h`。ホスト全体に効く） |
 | `GITLEAKS_CMD` | | gitleaks の `docker run` の代わり（テスト用） |
 

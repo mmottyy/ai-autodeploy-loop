@@ -25,7 +25,7 @@ id "$(whoami)"
 stat -c '%u:%g %n' ~/"$N" ~/"$N"/.git
 docker info -f '{{.SecurityOptions}}'    # no rootless / userns entries expected
 git --version                            # 2.39 or newer
-mkdir -p ~/.local/state && stat -c '%d %n' ~/.local/state ~/"$N"   # same device number (results are moved with mv -T)
+mkdir -p ~/.local/state   # STATE_DIR and REPO can be on different file systems
 docker info -f '{{.DockerRootDir}}'      # on another partition? set DISK_PATH to it
 ```
 

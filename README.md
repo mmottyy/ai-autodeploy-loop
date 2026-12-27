@@ -111,7 +111,8 @@ only after its own verification passes.
   ad-hoc browser scripts) either stops at a permission prompt or needs broad permissions. Pre-approve one fixed
   script with validated arguments instead (`examples/qa/qa-screenshot.js`), and watch it.
 - **Small, boring parts.** POSIX `sh`, `git`, `jq`, `flock`, systemd user units. Results are written via a temp
-  file and `mv -T` after re-checking that `.deploy` was not swapped for a symlink; request files are read with a
+  file in host storage. A fresh copy in `.deploy` inherits its SELinux label. Before publishing the copy with a local
+  rename, the host checks again that no symlink has replaced `.deploy`. Request files are read with a
   timeout (FIFOs) and must be exactly 40 lowercase hex digits; each SHA is tried at most `MAX_ATTEMPTS` times.
 
 ## Repository layout
@@ -194,7 +195,7 @@ Host: `~/.config/autodeploy/<name>.conf` (sourced as shell; see `host/config/exa
 | `DISK_PATH` | | where to measure free space (default `/`) |
 | `MAX_ATTEMPTS` | | tries per SHA (default 2) |
 | `MIN_INTERVAL` | | minimum seconds between deploy attempts (default 60; a request that comes too early waits for the timer) |
-| `STATE_DIR` | | lock and temp files (default `~/.local/state/autodeploy/<name>`; same file system as `REPO`) |
+| `STATE_DIR` | | lock and temp files (default `~/.local/state/autodeploy/<name>`; may be on a different file system from `REPO`) |
 | `PRUNE_CMD` | | cleanup after success (default `docker builder prune -f --filter until=72h`, host-wide) |
 | `GITLEAKS_CMD` | | replaces the gitleaks `docker run` (tests) |
 

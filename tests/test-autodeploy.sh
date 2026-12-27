@@ -306,6 +306,42 @@ export SWAP=1
 run
 check ".deploy swapped for a symlink during deploy: no result is written through it" test -z "$(ls -A "$T/elsewhere")"
 
+# Interpose at the copy boundary to make the name swap deterministic.
+for attack in symlink hardlink after-copy failed-copy; do
+  setup
+  sha=$(commit_work web/index.html v2)
+  request "$sha"
+  mkdir "$T/bin"
+  echo intact >"$T/victim"
+  cat >"$T/bin/cp" <<'STUB'
+#!/bin/sh
+set -eu
+for dest do :; done
+case "$dest" in
+  */.deploy/.result.*)
+    echo called >"$HOME/../copy.called"
+    victim=$HOME/../victim
+    case "$ATTACK" in
+      symlink) ln -s "$victim" "$dest" ;;
+      hardlink) ln "$victim" "$dest" ;;
+      after-copy) "$REAL_CP" "$@"; ln -sfT "$victim" "$dest"; exit 0 ;;
+      failed-copy) echo partial >"$dest"; exit 1 ;;
+    esac ;;
+esac
+exec "$REAL_CP" "$@"
+STUB
+  chmod +x "$T/bin/cp"
+  real_cp=$(command -v cp)
+  REAL_CP=$real_cp ATTACK=$attack PATH="$T/bin:$PATH" run
+  check "$attack: exercised staging" test -f "$T/copy.called"
+  check "$attack: unrelated host file unchanged" test "$(cat "$T/victim")" = intact
+  check "$attack: no temporary files" test -z "$(find "$T/work/.deploy" "$T/state" -name '.result.*' -o -name 'result.*')"
+  case "$attack" in
+    symlink|hardlink) check "$attack: valid result" json_ok "$sha" ;;
+    *) check "$attack: no partial or linked result" no_results ;;
+  esac
+done
+
 setup
 sha=$(commit_work web/index.html v2)
 rm -f "$T/work/.deploy/request"
