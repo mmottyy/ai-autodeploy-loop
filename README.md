@@ -176,6 +176,69 @@ systemctl --user enable --now autodeploy@$N.path autodeploy@$N.timer
 In the dev container: put `.autoloop/config` and `.autoloop/verify.sh` in the project, then run
 `MAX_CYCLES=1 container/autoloop.sh` inside tmux ([docs/container.md](docs/container.md)).
 
+## Start a guarded loop from the host
+
+Run `./run.sh` from a trusted, separate checkout on a Linux host (Python 3.9+,
+local Docker Engine 29 at `/var/run/docker.sock`, non-root user with Docker access).
+The host deployment service must already be set up. A successful cycle can
+trigger its normal push and deployment. The launcher never pushes or deploys.
+
+Prepare a reviewed local image and a clean, standalone development clone without
+Git remotes following [Codex](docs/codex.md) or [Claude Code](docs/claude.md).
+Install the matching `container/config.<agent>.example` as `.autoloop/config`
+and keep the wrapper guard enabled. The config selects the cycle and verification
+commands. The selected agent must match. Existing in-container entry points still work.
+
+```sh
+# Set these once in the trusted host shell. Use your own reviewed image tags.
+export APP_WORKSPACE="$HOME/myapp-dev"
+export AUTOLOOP_CODEX_STATE="$HOME/myapp-codex-home"
+export AUTOLOOP_CODEX_IMAGE="$(docker image inspect -f '{{.Id}}' myapp-codex:reviewed)"
+./run.sh --agent codex --cycles 1 --timeout 3600
+
+# Alternative for a Claude-configured clone
+export APP_WORKSPACE="$HOME/myapp-claude-dev"
+export AUTOLOOP_CLAUDE_STATE="$HOME/myapp-claude-home"
+export AUTOLOOP_CLAUDE_IMAGE="$(docker image inspect -f '{{.Id}}' myapp-claude:reviewed)"
+./run.sh --agent claude
+```
+
+Use dedicated, user-owned directories without group/other write access or
+symlinks. Give each agent a separate private HOME (0700). Sign in first with
+`codex login` (ChatGPT) or `claude auth login` in an isolated setup container
+using that HOME. Codex needs `.codex/config.toml`. Claude needs a CLI supporting
+`claude auth status`. Neither mount nor image may contain host credentials,
+sockets or unrelated data. Review the mount sources and their parents. Use
+absolute paths with letters, digits, slash, dot, underscore and hyphen only.
+
+Use a vendor-maintained Python 3.9 or newer. The dedicated Claude HOME
+contains `<STATE>/.claude/` and `<STATE>/.claude.json` side by side. Only
+`loggedIn: true` with `authMethod: claude.ai` passes the Claude login check.
+
+On SELinux hosts enable Docker SELinux integration. During isolated setup,
+mount both dedicated directories together with private `:Z` labels as in
+[the setup guide](docs/codex.md). Stop that setup container before launching.
+Check both with `ls -Zd "$APP_WORKSPACE" "$AUTOLOOP_CODEX_STATE"` (replace
+the second variable for Claude). Both must have `container_file_t` and the
+same private pair, e.g. `s0:c100,c200`. The launcher reads the labels and
+passes that level using `--security-opt label=level:s0:c100,c200`. It never
+relabels either mount. On mismatch stop and review the original provisioning.
+
+The launcher locks both directories and checks isolation and login in a fresh
+container. Defaults are one cycle and 3600 seconds before cleanup. The console
+shows selected loop events on exit. The complete loop output in the printed
+host-only 0600 log may contain secrets. Keep it private and rotate it.
+Ctrl-C (130), termination (143) or a launcher timeout (124) requests TERM
+for the loop process group and allows up to eight seconds before container
+cleanup. Otherwise the loop status is returned. Only the new container is removed.
+
+After interruption, inspect `docker ps -a --filter label=autoloop.run`.
+Use `--filter label=autoloop.run=ID` with the printed ID to identify a specific
+attempt, including a timed-out create. Check branch, status and pending requests
+inside the isolated development environment. Preserve unfinished work, review
+watched files in both mounts and restore a clean approved branch before retrying.
+Stopping the loop cannot recall an issued deployment request.
+
 ## Settings
 
 Host: `~/.config/autodeploy/<name>.conf` (sourced as shell; see `host/config/example.conf`).

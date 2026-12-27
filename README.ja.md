@@ -167,6 +167,66 @@ systemctl --user enable --now autodeploy@$N.path autodeploy@$N.timer
 開発コンテナでは、プロジェクトに `.autoloop/config` と `.autoloop/verify.sh` を置き、
 tmux の中で `MAX_CYCLES=1 container/autoloop.sh` から始める（[docs/container.md](docs/container.md)）。
 
+## ホストから開発ループを起動する
+
+Linux ホストの信頼済みチェックアウトで実行する。開発クローンとは別に置く。
+Python 3.9 以上、ローカル Docker Engine 29（`/var/run/docker.sock`）、Docker を使用できる
+非 root ユーザーを想定する。既存の配布サービスを先に設定する。起動コマンド自体は
+push や配布を行わないが、ループが出す要求によって通常の自動配布が実行される。
+
+[Codex](docs/codex.ja.md) または [Claude Code](docs/claude.ja.md) に従い、確認済みの
+ローカルイメージと、リモートも未コミット変更もない独立した開発クローンを用意する。
+対応する `container/config.<agent>.example` を `.autoloop/config` として配置し、
+ガードを有効にする。選択したエージェントと設定が一致した場合に既存の
+`AUTOLOOP_CYCLE_CMD` と検証設定を使う。従来のコンテナ内からの起動も引き続き使える。
+
+```sh
+# 確認済みのイメージ名と専用ディレクトリに合わせて設定する
+export APP_WORKSPACE="$HOME/myapp-dev"
+export AUTOLOOP_CODEX_STATE="$HOME/myapp-codex-home"
+export AUTOLOOP_CODEX_IMAGE="$(docker image inspect -f '{{.Id}}' myapp-codex:reviewed)"
+./run.sh --agent codex --cycles 1 --timeout 3600
+
+# Claude 用の開発クローンを使う場合
+export APP_WORKSPACE="$HOME/myapp-claude-dev"
+export AUTOLOOP_CLAUDE_STATE="$HOME/myapp-claude-home"
+export AUTOLOOP_CLAUDE_IMAGE="$(docker image inspect -f '{{.Id}}' myapp-claude:reviewed)"
+./run.sh --agent claude
+```
+
+両ディレクトリは実行者が所有し、グループや他ユーザーの書き込みを禁止する。
+リンクを避け、英数字と `/._-` だけを使った絶対パスを指定する。各エージェント専用の
+HOME（0700）を分け、隔離した準備用コンテナで同じ HOME を使い、事前に
+`codex login`（ChatGPT）または `claude auth login` を済ませる。Codex には
+`.codex/config.toml`、Claude には `claude auth status` 対応版が必要。
+イメージとマウント元にはホストの鍵、ソケット、無関係なデータを入れない。
+親ディレクトリも確認する。
+
+ホストでは保守中の Python 3.9 以上を使う。Claude 専用 HOME の直下に
+`<STATE>/.claude/` と `<STATE>/.claude.json` を並べる。
+Claude の認証では loggedIn が真で authMethod が claude.ai の場合だけ許可する。
+
+SELinux 環境では Docker の SELinux 連携を有効にする。[準備手順](docs/codex.ja.md)
+に従い、初回準備用コンテナに専用の両領域を同時に `:Z` でマウントする。
+準備用コンテナを停止し、`ls -Zd "$APP_WORKSPACE" "$AUTOLOOP_CODEX_STATE"`
+で確認する。Claude の場合は後者を AUTOLOOP_CLAUDE_STATE に替える。
+両方とも container_file_t で同一の専用カテゴリ対（例 `s0:c100,c200`）が必要。
+起動時は読み取った値を `--security-opt label=level:s0:c100,c200` の形式で渡す。
+ラベルは変更しない。不一致時は停止し、準備時の構成を見直す。
+
+両領域をロックして専用コンテナで隔離と認証を確認する。既定は1回、後片付けを
+除く制限時間は3600秒。終了時に主な停止理由と退避記録を表示する。
+表示されたホスト専用ログ（0600）にはループの生出力が入り、秘密情報が含まれ得る。
+公開せず定期的に整理する。Ctrl-C（130）、TERM（143）、時間切れ（124）では
+ループのプロセスグループに TERM を送り、最長8秒待って今回のコンテナだけを
+停止・削除する。通常はループの終了コードを返す。
+
+中断後は `docker ps -a --filter label=autoloop.run` で残存コンテナを確認する。
+作成時の時間切れでも、表示された ID を使い `--filter label=autoloop.run=ID` で
+対象を絞れる。隔離した開発環境でブランチ、未コミット変更、配布要求を確認する。
+作業内容を保全し、両領域の監視対象を確認して承認済みのクリーンなブランチに
+戻してから再開する。発行済みの配布要求はループ停止後も取り消されない。
+
 ## 設定項目
 
 ホスト: `~/.config/autodeploy/<名前>.conf`（シェルとして読み込む。例は `host/config/example.conf`）。

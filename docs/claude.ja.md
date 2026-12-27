@@ -9,7 +9,7 @@ Claude Code は、Codex と同じサイクルのスクリプト（`container/cod
 ## 導入
 
 1. [docs/codex.ja.md](codex.ja.md) の、強化した Docker 開発コンテナを使う（root 以外の UID、`cap_drop: [ALL]`、`no-new-privileges`、既定の seccomp。docker のソケット、ホストのホーム、Git やクラウドの認証情報は入れない）。イメージには git・jq・python3・util-linux・gitleaks と並べて Claude Code の CLI を入れる（例: `npm install --global @anthropic-ai/claude-code@<固定した版>`）。
-2. Claude 専用の状態ディレクトリを、コンテナのユーザーの `~/.claude`（と `~/.claude.json`）としてマウントし、コンテナの中で一度 Claude のサブスクリプションでログインする。作業フォルダの外に置くこと。ループは環境変数の `ANTHROPIC_API_KEY` と `ANTHROPIC_AUTH_TOKEN` を消す。
+2. 専用ディレクトリをコンテナの HOME 全体にマウントする。作業領域外に `<STATE>/.claude/` と `<STATE>/.claude.json` を並べ、隔離したコンテナ内で Claude のサブスクリプションにログインする。ループは `ANTHROPIC_API_KEY` と `ANTHROPIC_AUTH_TOKEN` を消す。
 3. プロジェクトに次をコピーする。
    - `container/config.claude.example` → `.autoloop/config`
    - `container/codex-cycle.sh`、`container/codex-supervise.py` → `.autoloop/`

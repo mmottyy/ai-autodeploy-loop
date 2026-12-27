@@ -9,7 +9,7 @@ This replaces the older skill mode (`examples/claude-code/autocycle.md`), where 
 ## Setup
 
 1. Use the hardened Docker development container from [docs/codex.md](codex.md) (non-root UID, `cap_drop: [ALL]`, `no-new-privileges`, default seccomp, no Docker socket, no host home, no Git or cloud credentials). Install the Claude Code CLI in the image (for example `npm install --global @anthropic-ai/claude-code@<pinned version>`) next to git, jq, python3, util-linux and gitleaks.
-2. Mount a dedicated Claude state directory as the container user's `~/.claude` (and `~/.claude.json`) and sign in once with your Claude subscription inside the container. Keep it outside the workspace. The loop removes `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` from the environment.
+2. Mount a private directory as the entire container HOME. Keep `<STATE>/.claude/` and `<STATE>/.claude.json` together outside the workspace. Sign in once inside the isolated container with your Claude subscription. The loop clears `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN`.
 3. Copy these into the project:
    - `container/config.claude.example` → `.autoloop/config`
    - `container/codex-cycle.sh`, `container/codex-supervise.py` → `.autoloop/`
