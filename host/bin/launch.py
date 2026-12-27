@@ -303,32 +303,38 @@ def static_repo(text):
 def check_deployment(project, agent, work):
     """Compare with the host deploy configs, so that no second copy of REPO is needed.
 
-    True: the service of this project watches the workspace. False: could not tell.
+    True: the service of this project watches the workspace. False: could not tell
+    (no config, or one that is not a plain assignment). A known mismatch is a Failure:
+    nobody would handle the requests, and the loop would only notice after the work.
     """
+    expected = (project, f"{project}-{agent}")
+    repos = {}  # service -> REPO, or None if it could not be read as plain text
     try:
         folder = open_directory(((".config", 0o022), ("autodeploy", 0o022)))
     except (OSError, Failure):
         return False
     try:
-        watching = []
         for file in sorted(os.listdir(folder)):
             if not file.endswith(".conf") or not valid_name(file[:-5]):
                 continue
             try:
-                repo = static_repo(read_private(folder, file, 0o022))
+                repos[file[:-5]] = static_repo(read_private(folder, file, 0o022))
             except (OSError, UnicodeError, Failure):
-                continue
-            if repo and os.path.realpath(repo) == str(work):
-                watching.append(file[:-5])
+                repos[file[:-5]] = None
     finally:
         os.close(folder)
-    if not watching:
-        return False
+    watching = [name for name, repo in repos.items() if repo and os.path.realpath(repo) == str(work)]
     if len(watching) > 1:
         raise Failure("several deploy services use this workspace: " + ", ".join(watching))
-    if watching[0] not in (project, f"{project}-{agent}"):
-        raise Failure(f"this workspace belongs to deploy service {watching[0]}, not to {project}")
-    return True
+    if watching:
+        if watching[0] not in expected:
+            raise Failure(f"this workspace belongs to deploy service {watching[0]}, not to {project}")
+        return True
+    known = [name for name in expected if name in repos]
+    if known and all(repos[name] for name in known):
+        raise Failure("no deploy service would handle requests from this workspace "
+                      f"(another REPO is set in: {', '.join(known)})")
+    return False
 
 
 def list_projects():

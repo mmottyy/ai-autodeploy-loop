@@ -275,15 +275,23 @@ install -m 600 host/config/project.example.json ~/.config/autoloop/projects/myap
 There is no deploy setting in the JSON file, so nothing has to be kept in sync. The loop writes its request into the
 workspace, and the service whose `REPO` is that workspace deploys it. The launcher reads `REPO` from
 `~/.config/autodeploy/*.conf` as text (it never runs those files) and stops if the workspace belongs to a service
-other than `<project>` or `<project>-<agent>`, or to several services. It understands plain values such as
-`REPO=/srv/dev/myapp` or `REPO=$HOME/myapp-dev`. Anything else is reported as `NOT CHECKED`. The watched path of the
-systemd unit is not checked: keep it equal to `REPO`.
+other than `<project>` or `<project>-<agent>`, or to several services. It also stops if the services with those names
+use another workspace, because nothing would answer the request. It understands plain values such as
+`REPO=/srv/dev/myapp` or `REPO=$HOME/myapp-dev`. If there is no service with those names, or its `REPO` is written in
+another way, the result is `NOT CHECKED` and the loop can start. The watched path of the systemd unit is not checked:
+keep it equal to `REPO`.
 
 Two layouts work for a project that uses both agents:
 
 - **One workspace, agents take turns (simplest).** Give both agents the same `workspace` and separate `state`. One deploy
-  service (`myapp`) is enough. Before switching, replace `.autoloop/config` with the other agent's file and commit it. The
-  launcher refuses the agent that the config does not name.
+  service (`myapp`) is enough. The launcher refuses the agent that `.autoloop/config` does not name, so switch like this:
+  1. Stop the loop. In the isolated development environment, replace `.autoloop/config` with the other agent's file
+     and commit only that change on the target branch.
+  2. `.autoloop/` is normally outside `ALLOW` or in `DENY`, and every commit since the last deploy is checked. With the
+     commit alone, the next cycle would stop with `needs-human`. Review the change on the host as described under
+     [needs-human](docs/install-host.md#day-to-day), then push and deploy it with
+     `~/bin/autodeploy.sh myapp --reviewed <SHA>`. This also brings production to that commit.
+  3. Run `--check`, then start the other agent.
 - **One workspace per agent.** Each needs its own deploy service (`myapp-codex`, `myapp-claude`) with its own `REPO` and
   `BARE`. A service refuses to deploy when the other agent has already moved the remote branch, so bring the
   other workspace up to date before using it.

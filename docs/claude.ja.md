@@ -16,7 +16,7 @@ Claude Code は、Codex と同じサイクルのスクリプト（`container/cod
    - `examples/codex/autocycle.md` → `.autoloop/autocycle.md`（指示はエージェントに依存しない）
    - `examples/codex/AGENTS.md` → `AGENTS.md`（ホストの ALLOW/DENY/URL_CHECK_PATHS を確認して写す）
 4. いつも通りループを起動する: `sh .autoloop/autoloop.sh`（`container/autoloop.sh` のコピー）。
-5. ホストから起動するときは、作業領域、状態ディレクトリ、イメージ ID を `~/.config/autoloop/projects/<名前>.json` の `claude` に登録し、`./run.sh --project <名前> --agent claude --check` で確認してから、`--check` を外して実行する。状態ディレクトリは Codex と共有しない。[README の説明](../README.ja.md#複数のプロジェクトを使い分ける---project)を参照。
+5. ホストから起動するときは、作業領域、状態ディレクトリ、イメージ ID を `~/.config/autoloop/projects/<名前>.json` の `claude` に登録し、`./run.sh --project <名前> --agent claude --check` で確認してから、`--check` を外して実行する。状態ディレクトリは Codex と共有しない。作業領域を共有する場合、切り替え時には `.autoloop/config` の変更を確認済みで配布（`--reviewed`）する。[README の説明](../README.ja.md#複数のプロジェクトを使い分ける---project)を参照。
 
 ## Claude Code の起動のしかた
 

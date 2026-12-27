@@ -263,14 +263,21 @@ install -m 600 host/config/project.example.json ~/.config/autoloop/projects/myap
 JSON に配布の設定は書かないので、二重に管理するものはない。ループは workspace に要求を書き、その workspace を `REPO` に
 持つサービスが配布する。起動コマンドは `~/.config/autodeploy/*.conf` の `REPO` を文字として読み（実行はしない）、
 workspace が `<プロジェクト>` か `<プロジェクト>-<エージェント>` 以外のサービスのものだった場合と、複数のサービスのもの
-だった場合は止まる。読み取れるのは `REPO=/srv/dev/myapp` や `REPO=$HOME/myapp-dev` のような単純な値だけで、それ以外は
-`NOT CHECKED` と表示する。systemd のユニットが見張るパスは確認しないので、`REPO` とそろえておく。
+だった場合は止まる。この2つの名前のサービスが別の workspace を使っている場合も、要求に応えるサービスがないので止まる。
+読み取れるのは `REPO=/srv/dev/myapp` や `REPO=$HOME/myapp-dev` のような単純な値だけ。この名前のサービスがない場合と、
+`REPO` がほかの書き方の場合は `NOT CHECKED` と表示し、起動はできる。systemd のユニットが見張るパスは確認しないので、
+`REPO` とそろえておく。
 
 両方のエージェントを使うプロジェクトでは、次のどちらかにする。
 
 - **workspace を1つにして交代で使う（簡単）。** 両方に同じ `workspace` と、別々の `state` を指定する。配布サービスは `myapp` の
-  1つで足りる。切り替える前に `.autoloop/config` をもう一方のエージェント用に置き換えてコミットする。設定と違う
-  エージェントでの起動は拒否する。
+  1つで足りる。`.autoloop/config` と違うエージェントでの起動は拒否するので、次の手順で切り替える。
+  1. ループを止める。隔離した開発環境で `.autoloop/config` をもう一方のエージェント用に置き換え、その変更だけを
+     対象ブランチにコミットする。
+  2. `.autoloop/` は通常 `ALLOW` の外か `DENY` の中にあり、配布は前回以降の全コミットを検査する。コミットしただけでは、
+     次のサイクルが `needs-human` で止まる。ホストで [needs-human の手順](docs/install-host.md#day-to-day)どおりに差分を
+     確認し、`~/bin/autodeploy.sh myapp --reviewed <SHA>` で push と配布を済ませる。これで本番もそのコミットにそろう。
+  3. `--check` で確認してから、もう一方のエージェントで起動する。
 - **エージェントごとに workspace を分ける。** それぞれに `REPO` と `BARE` を分けた配布サービス（`myapp-codex`、`myapp-claude`）が
   要る。もう一方がリモートのブランチを先に進めていると配布は拒否されるので、使う前にその workspace を最新にする。
 

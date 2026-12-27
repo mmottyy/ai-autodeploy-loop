@@ -189,6 +189,11 @@ class ProjectFiles(unittest.TestCase):
             for suffix in (".md", ".ja.md"):
                 text = (ROOT / (name + suffix)).read_text()
                 self.assertTrue("--project" in text and "~/.config/autoloop/projects" in text, name + suffix)
+        for suffix in (".md", ".ja.md"):  # switching agents changes a file that needs a human review
+            text = (ROOT / ("README" + suffix)).read_text().split("#### ")
+            section = next(part for part in text if "take turns" in part or "交代で使う" in part)
+            self.assertIn("--reviewed <SHA>", section)
+            self.assertIn("needs-human", section)
 
 
 class Fixture(unittest.TestCase):
@@ -630,14 +635,49 @@ class Projects(Fixture):
         self.deploy("myapp", work)
         self.refuse("several deploy services")
 
+    def accept(self, deployment, agent="codex"):
+        """--check and a launch both go ahead, with the given deployment line."""
+        code, output = self.cli("--project", "myapp", "--agent", agent, "--check")
+        self.assertEqual(code, 0, output)
+        self.assertIn(f"Deployment: {deployment}", output)
+        code, output = self.start("myapp", agent)
+        self.assertEqual(code, 0, output)
+        self.assertEqual("no deploy config could be matched" in output, deployment != "PASS\n")
+        self.log.unlink()
+
+    def test_known_deploy_mismatch(self):
+        """A readable service that watches another workspace would leave the request unanswered."""
+        elsewhere = self.base / "elsewhere"
+        self.deploy("myapp", elsewhere)
+        self.refuse("another REPO is set in: myapp)")
+        self.deploy("another-app", self.config["another-app"]["codex"]["workspace"])
+        self.refuse("another REPO is set in: myapp)")
+        self.deploy("myapp-codex", elsewhere)
+        self.refuse("another REPO is set in: myapp, myapp-codex)")
+        # Either allowed name is enough.
+        self.deploy("myapp-codex", self.config["myapp"]["codex"]["workspace"])
+        self.accept("PASS\n")
+
+    def test_deploy_service_per_agent(self):
+        self.deploy("myapp", self.config["myapp"]["codex"]["workspace"])
+        self.accept("PASS\n")
+        self.refuse("another REPO is set in: myapp)", agent="claude")
+        self.deploy("myapp-claude", self.config["myapp"]["claude"]["workspace"])
+        self.accept("PASS\n", agent="claude")
+        self.accept("PASS\n")
+
     def test_unknown_deploy_service(self):
+        self.accept("NOT CHECKED")  # no deploy directory
+        self.deploy("another-app", self.config["another-app"]["codex"]["workspace"])
+        self.accept("NOT CHECKED")  # only services of other projects
         self.deploy("myapp", "$(pwd)")
-        code, output = self.cli("--project", "myapp", "--agent", "codex", "--check")
-        self.assertEqual(code, 0, output)
-        self.assertIn("Deployment: NOT CHECKED", output)
-        code, output = self.start("myapp")
-        self.assertEqual(code, 0, output)
-        self.assertIn("no deploy config could be matched", output)
+        self.accept("NOT CHECKED")
+        # One unreadable candidate could still be the right one.
+        self.deploy("myapp-codex", self.base / "elsewhere")
+        self.accept("NOT CHECKED")
+        self.deploy("myapp", self.base / "elsewhere")
+        (self.host / ".config/autodeploy/myapp.conf").chmod(0o620)
+        self.accept("NOT CHECKED")
 
     def test_in_use(self):
         for key in ("workspace", "state"):
