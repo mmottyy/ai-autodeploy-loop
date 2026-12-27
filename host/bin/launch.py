@@ -8,7 +8,9 @@ import re
 import signal
 import subprocess
 import sys
+import tempfile
 import time
+import uuid
 
 # Shell configuration is executable project code. Never source it on the host.
 CHECK = r"""
@@ -38,7 +40,10 @@ CODEX_SOURCE_ONLY=yes
 login=$(codex_cli login status 2>&1)
 printf '%s\n' "$login" | grep -Fxq 'Logged in using ChatGPT'
 """,
-    "claude": 'env -i PATH="$PATH" HOME="$HOME" claude auth status',
+    "claude": r"""
+status=$(env -i PATH="$PATH" HOME="$HOME" claude auth status)
+printf '%s' "$status" | jq -es 'length == 1 and .[0].loggedIn == true and .[0].authMethod == "claude.ai"' >/dev/null || exit 1
+""",
 }
 
 
@@ -97,6 +102,74 @@ def validate(work, state):
             raise Failure("missing or linked control file")
 
 
+# These snippets run only inside the disposable container. Keep the group ID
+# out of both persistent mounts and never signal a host process by that ID.
+RUN_LOOP = """
+import os
+if os.getpgrp() != os.getpid():
+    os.setsid()
+with open('/tmp/autoloop.pgid', 'x') as pid:
+    pid.write(str(os.getpid()))
+os.execlp('sh', 'sh', '.autoloop/autoloop.sh')
+"""
+TERM_LOOP = """
+import os, signal
+with open('/tmp/autoloop.pgid') as pid:
+    group = int(pid.read(16))
+if group > 1 and os.getpgid(group) == group:
+    os.killpg(group, signal.SIGTERM)
+"""
+
+
+def selinux_flags(options, locks):
+    if not isinstance(options, list):
+        raise Failure("cannot determine Docker security options")
+    if not any(option.split(",")[0] == "name=selinux" for option in options):
+        if Path("/sys/fs/selinux/enforce").exists():
+            raise Failure("SELinux host requires Docker SELinux integration")
+        return []
+    levels = []
+    for fd in locks:
+        try:
+            label = os.getxattr(fd, "security.selinux").rstrip(b"\0").decode("ascii")
+        except (OSError, UnicodeError) as error:
+            raise Failure("cannot read SELinux labels on workspace and HOME") from error
+        match = re.fullmatch(r"[^:]+:[^:]+:container_file_t:(s0:c[0-9]+,c[0-9]+)", label)
+        if not match:
+            raise Failure("expected private SELinux container_file_t labels on both mounts")
+        levels.append(match[1])
+    if levels[0] != levels[1]:
+        raise Failure("SELinux category mismatch between workspace and agent HOME")
+    return ["--security-opt", "label=level:" + levels[0]]
+
+
+def private_log(work, state):
+    # Use the host home directly. validate() excludes it from both mounts.
+    home = Path.home().resolve(strict=True)
+    if any(home.is_relative_to(root) for root in (work, state)):
+        raise Failure("log directory overlaps a mount")
+    fd, name = tempfile.mkstemp(dir=home, prefix=".autoloop-", suffix=".log")
+    os.fchmod(fd, 0o600)
+    print(f"autoloop: private log {name}", flush=True)
+    return os.fdopen(fd, "w+b")
+
+
+def show_events(log):
+    # Command text and arbitrary verifier output stay private. Bound memory
+    # even if a command writes an arbitrarily long line without a newline.
+    log.seek(0)
+    while True:
+        line = log.readline(2048)
+        if not line:
+            return
+        if not line.endswith(b"\n"):
+            while line and not line.endswith(b"\n"):
+                line = log.readline(2048)
+            continue
+        if re.fullmatch(rb"\[autoloop [0-9: -]+\] (?:stopping: |archived startup request as |deploy ok: )[ -~]+\n", line):
+            print(line.decode("ascii"), end="", flush=True)
+
+
 def launch(args):
     prefix = "AUTOLOOP_" + args.agent.upper()
     work = directory("APP_WORKSPACE")
@@ -107,20 +180,29 @@ def launch(args):
     validate(work, state)
     deadline = time.monotonic() + args.timeout
 
-    def docker(*cmd, capture=False, cleanup=False):
-        limit = 20 if cleanup else deadline - time.monotonic()
+    def docker(*cmd, capture=False, cleanup=False, log=None):
+        limit = cleanup if cleanup else deadline - time.monotonic()
         if limit <= 0:
             raise Failure("timeout", 124)
         # Do not forward raw output, including CLI errors and inspect metadata.
         with subprocess.Popen(["docker", "--host", "unix:///var/run/docker.sock", *cmd],
-                              stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                              stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
+                              stdin=subprocess.DEVNULL, stderr=subprocess.STDOUT if log else subprocess.DEVNULL,
+                              stdout=subprocess.PIPE if capture else (log or subprocess.DEVNULL),
                               start_new_session=True) as proc:
             try:
                 out, _ = proc.communicate(timeout=limit)
             except BaseException:
-                proc.kill()
-                proc.wait()
+                if log and proc.poll() is None:
+                    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                        signal.signal(sig, signal.SIG_IGN)
+                    try:
+                        docker("exec", cid, "python3", "-I", "-c", TERM_LOOP, cleanup=3)
+                        proc.wait(timeout=8)
+                    except (Failure, subprocess.TimeoutExpired, OSError):
+                        print("autoloop: graceful shutdown incomplete", file=sys.stderr)
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
                 raise
         if proc.returncode:
             code = proc.returncode
@@ -141,10 +223,13 @@ def launch(args):
         who = f"{os.getuid()}:{os.getgid()}"
         home = "/home/codex" if args.agent == "codex" else "/home/agent"
         mounts = {"/workspace": str(work), home: str(state)}
-        flags = []
+        security = json.loads(docker("info", "--format", "{{json .SecurityOptions}}", capture=True))
+        flags = selinux_flags(security, locks)
+        run_id = uuid.uuid4().hex
+        flags += ["--label", f"autoloop.run={run_id}", "--label", f"autoloop.agent={args.agent}"]
         for target, source in mounts.items():
             flags += ["--mount", f"type=bind,src={source},dst={target},bind-recursive=disabled"]
-        print("autoloop: creating isolated container", flush=True)
+        print(f"autoloop: creating isolated container (autoloop.run={run_id})", flush=True)
         raw = docker("create", "--pull=never", "--init", "--user", who,
                      "--workdir", "/workspace", "--cap-drop=ALL",
                      "--security-opt=no-new-privileges", "--pids-limit=256",
@@ -185,17 +270,21 @@ def launch(args):
                               "container with the same dedicated HOME", error.code) from None
             raise
         print(f"autoloop: starting {args.agent}", flush=True)
-        docker(*execute, "sh", ".autoloop/autoloop.sh")
+        with private_log(work, state) as log:
+            try:
+                docker(*execute, "python3", "-I", "-c", RUN_LOOP, log=log)
+            finally:
+                show_events(log)
     finally:
         for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             signal.signal(sig, signal.SIG_IGN)
         try:
             if cid:
                 try:
-                    docker("stop", "--timeout", "8", cid, cleanup=True)
+                    docker("stop", "--timeout", "8", cid, cleanup=20)
                 except (Failure, subprocess.TimeoutExpired):
                     print("autoloop: stop failed; forcing removal", file=sys.stderr)
-                docker("rm", "-fv", cid, cleanup=True)
+                docker("rm", "-fv", cid, cleanup=20)
         finally:
             for fd in locks:
                 os.close(fd)
