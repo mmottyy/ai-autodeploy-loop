@@ -38,3 +38,4 @@ jobs:
         with:
           python-version: '3.9'
       - run: python3 -I tests/test-launch.py
+      - run: python3 -I tests/test-import.py

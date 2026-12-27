@@ -153,7 +153,7 @@ request はループが自分で検証を通してから書く。
 | Docker | **BuildKit**（23.0 から既定）と **Compose v2**（`docker compose`）が使える Docker Engine | Dockerfile の `RUN --network=none` には BuildKit が要る。例のデプロイは `docker compose` を使う。gitleaks は `docker run` で動かす |
 | Podman（Docker の代わり） | 試していない | `GITLEAKS_CMD`（`GITLEAKS_CMD <bare> <SHA>` で呼ばれるラッパー）と `PRUNE_CMD`（例: `podman image prune -f`）を設定し、デプロイコマンドで `podman compose` を使う。使う podman/buildah の版が `RUN --network=none` に従うかを確かめる |
 | `run.sh`（使う場合） | ホストに Python **3.9 以上**、`/var/run/docker.sock` で動く Docker Engine **29** | ホストからループを始めるときだけ要る。Python の追加パッケージは要らない |
-| ほかのホストのツール | `flock`（util-linux）。ホストに `jq` は要らない | |
+| ほかのホストのツール | `flock` と、バックログ取り込み時の `setsid --wait`（util-linux）。ホストに `jq` は要らない | |
 | 開発コンテナ | エージェントの CLI、git、`jq`、`flock`、gitleaks（同じ版）、QA の例には node 18 以上。`run.sh` と Codex・Claude のラッパーには `python3` | ループとテストは `jq` を使う。テストは git 2.39.5・node 22 で通している |
 
 - 作業フォルダはホストからバインドマウントし、uid をホストのユーザーとそろえる。**docker のソケットと git の認証情報は、コンテナに入れない。**

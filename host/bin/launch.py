@@ -565,6 +565,13 @@ def check(args):
 SYNC_REASONS = (
     "ambiguous import remote",
     "invalid backlog changes",
+    "changes outside Next are not allowed",
+    "only unchecked task additions are allowed",
+    "unsupported characters in backlog task",
+    "invalid task text or spacing",
+    "duplicate task in candidate",
+    "existing backlog lines changed or removed",
+    "could not lock workspace; check the private log",
     "missing newline before backlog insertion",
     "expected one Next section",
     "cannot verify backlog history",

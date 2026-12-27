@@ -349,16 +349,20 @@ sync_workspace() (
   fi
   if [ -n "$SHARED" ]; then
     verify_lock
-    set -- exec -i "$SHARED" /bin/sh
+    # Defer cancellation in this subshell until Git releases index.lock.
+    # Keep docker exec outside the launcher's signal group so that cleanup
+    # cannot remove the shared container mid-checkout.
+    trap '' TERM INT HUP
+    set -- setsid --wait docker --host unix:///var/run/docker.sock exec -i "$SHARED" /bin/sh
   else
-    set -- run --rm -i --pull=never --network=none \
+    set -- docker --host unix:///var/run/docker.sock run --rm -i --pull=never --network=none \
       --read-only --tmpfs /tmp --cap-drop=ALL --security-opt=no-new-privileges "$@" \
       --user "$(id -u):$(id -g)" -w /workspace --env HOME=/tmp \
       --mount "type=bind,src=$REPO,dst=/workspace,bind-recursive=disabled" \
       --entrypoint /bin/sh "$image"
   fi
   # shellcheck disable=SC2016 # positional arguments belong to the isolated shell
-  docker --host unix:///var/run/docker.sock "$@" -ec '
+  "$@" -ec '
       stop() { echo "backlog sync stopped: $1" >&2; exit 1; }
       test ! -L .deploy && test -d .deploy || stop "invalid deployment directory"
       test ! -L .deploy/.codex-loop.lock || stop "invalid workspace lock"
@@ -751,7 +755,7 @@ start_import() {
   holder=$!
   exec 5<&-
   while ! grep -qx ready "$scratch/ready" 2>/dev/null; do
-    kill -0 "$holder" 2>/dev/null || finish fail "workspace locked"
+    kill -0 "$holder" 2>/dev/null || finish fail "could not lock workspace; check the private log"
     sleep 0.1
   done
   SHARED=$(cat "$scratch/cid")

@@ -161,7 +161,7 @@ only after its own verification passes.
 | Docker | Docker Engine with **BuildKit** (default since 23.0) and **Compose v2** (`docker compose`) | `RUN --network=none` in the Dockerfile needs BuildKit; the example deploy uses `docker compose`; gitleaks runs as `docker run` |
 | Podman (instead of Docker) | not tested | set `GITLEAKS_CMD` (a wrapper called as `GITLEAKS_CMD <bare repo> <SHA>`) and `PRUNE_CMD` (e.g. `podman image prune -f`), use `podman compose` in your deploy command, and check that your podman/buildah version honors `RUN --network=none` |
 | `run.sh` (optional) | Python **3.9+** on the host, Docker Engine **29** at `/var/run/docker.sock` | only for starting the loop from the host. No Python packages are needed |
-| other host tools | `flock` (util-linux), `jq` is not needed on the host | |
+| other host tools | `flock` and, for backlog imports, `setsid --wait` (util-linux). `jq` is not needed on the host | |
 | dev container | the agent CLI, git, `jq`, `flock`, gitleaks (same version), node 18+ for the QA example. `python3` for `run.sh` and the Codex/Claude wrapper | the loop and its tests use `jq`; the tests ran with git 2.39.5 and node 22 |
 
 - The workspace is bind-mounted from the host with the same uid as the host user. **No docker socket and no git

@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import runpy
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -52,6 +53,12 @@ class Lines(unittest.TestCase):
                     "- [ ] a\n- [ ] a", "- [ ] " + "a"*495):
             with self.assertRaises(MOD["Rejected"]):
                 delta(before, lines(BASE.replace("## Done", bad+"\n## Done")))
+        for text, reason in (("x\u202e", "unsupported characters"),
+                             ("x\n- [ ] x", "duplicate task")):
+            with self.assertRaisesRegex(MOD["Rejected"], reason):
+                delta(before, lines(BASE.replace("## Done", "- [ ] " + text + "\n## Done")))
+        with self.assertRaisesRegex(MOD["Rejected"], "existing backlog lines"):
+            delta(before, lines(BASE.replace("original", "edited")))
         items = [f"- [ ] {i:02}" + "字"*492 for i in range(21)]
         append = MOD["append_tasks"]
         self.assertEqual(delta(before, append(before, items[:20])), items[:20])
@@ -183,6 +190,20 @@ echo "$1" >>"$HOME/calls"
         self.assertIn("excluded=1 new=1", self.launch())
         self.assertIn("concurrent", (self.work/"BACKLOG.md").read_text())
 
+    def test_executable_history_only(self):
+        path = self.root / "pr/BACKLOG.md"
+        path.chmod(0o755)
+        self.commit(BASE + "- [x] old task\n")
+        self.assertTrue(self.git("pr", "ls-tree", "HEAD", "BACKLOG.md").startswith("100755"))
+        path.chmod(0o644)
+        self.commit(BASE)
+        self.git("pr", "push", "-q", "origin", "main")
+        self.publish("old task\n- [ ] fresh")
+        self.assertIn("excluded=1 new=1", self.launch())
+        path.chmod(0o755)
+        self.publish("executable candidate")
+        self.assertIn("expected a regular backlog file", self.launch(False))
+
     def test_push_result_unknown(self):
         self.publish()
         git = shutil.which("git")
@@ -213,8 +234,35 @@ case " $* " in *" push "*) exit 1 ;; esac
         self.launch(False)
         (self.root/"pr/other").touch()
         self.publish()
-        self.launch(False)
+        self.assertIn("expected only BACKLOG.md", self.launch(False))
         self.assertEqual(self.tip(), original)
+
+    def test_interrupt_during_fast_forward(self):
+        self.publish()
+        # Delay only the workspace checkout, while Git holds index.lock.
+        git_dir = self.work / ".git"
+        (git_dir / "info/attributes").write_text("BACKLOG.md filter=delay\n")
+        self.git("dev", "config", "filter.delay.smudge", "touch .git/smudging; sleep 2; cat")
+        self.git("dev", "config", "filter.delay.clean", "cat")
+        self.git("dev", "config", "filter.delay.required", "true")
+        with subprocess.Popen(self.command, env=self.env, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, text=True) as proc:
+            for _ in range(300):
+                if proc.poll() is not None or (git_dir/"smudging").exists():
+                    break
+                time.sleep(.05)
+            in_checkout = (git_dir/"smudging").exists() and (git_dir/"index.lock").exists()
+            proc.send_signal(signal.SIGINT)
+            output, _ = proc.communicate(timeout=15)
+        self.assertTrue(in_checkout, output)
+        self.assertEqual(proc.returncode, 130, output)
+        self.assertFalse((git_dir/"index.lock").exists())
+        self.assertEqual(self.git("dev", "status", "--porcelain"), "")
+        pushed = self.tip()
+        self.assertEqual(self.git("dev", "rev-parse", "HEAD"), pushed)
+        self.assertFalse((self.root/"calls").exists())
+        self.assertIn("new=0", self.launch())
+        self.assertEqual((self.root/"calls").read_text().splitlines(), [pushed])
 
     def test_locks_and_kill(self):
         original = self.tip()
@@ -222,7 +270,7 @@ case " $* " in *" push "*) exit 1 ;; esac
         lock = self.work/".deploy/.codex-loop.lock"
         with lock.open("a") as file:
             fcntl.flock(file, fcntl.LOCK_EX)
-            self.launch(False)
+            self.assertIn("could not lock workspace", self.launch(False))
         self.script("scan", '#!/bin/sh\ntouch "$HOME/waiting"\nwhile test ! -e "$HOME/go"; do sleep .05; done\n')
         with subprocess.Popen(self.command, env=self.env, stdout=subprocess.DEVNULL,
                               stderr=subprocess.DEVNULL) as proc:

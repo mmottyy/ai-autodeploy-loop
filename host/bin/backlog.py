@@ -40,6 +40,10 @@ def lines_of(data):
 def additions(before, after):
     start, end = section(before)
     section(after)
+    # Check the original subsequence first: an edited task can otherwise
+    # look like an insertion until the next blank line or heading.
+    remaining = iter(after)
+    require(all(line in remaining for line in before), "existing backlog lines changed or removed")
     index = 0
     extra = []
     keys = set()
@@ -47,15 +51,17 @@ def additions(before, after):
         if index < len(before) and line == before[index]:
             index += 1
             continue
-        require(start <= index <= end and line.startswith("- [ ] "))
+        require(start <= index <= end, "changes outside Next are not allowed")
+        require(line.startswith("- [ ] "), "only unchecked task additions are allowed")
         text = line.removesuffix("\n")
         require(len(text) <= 500 and len(extra) < 20, "backlog import limit exceeded")
-        require(all(unicodedata.category(c) not in ("Cc", "Cf", "Zl", "Zp") for c in text))
+        require(all(unicodedata.category(c) not in ("Cc", "Cf", "Zl", "Zp") for c in text),
+                "unsupported characters in backlog task")
         key = text[6:].strip()
-        require(key and key not in keys and not text[6].isspace())
+        require(key and not text[6].isspace(), "invalid task text or spacing")
+        require(key not in keys, "duplicate task in candidate")
         keys.add(key)
         extra.append(text)
-    require(index == len(before))
     return extra
 
 
@@ -80,12 +86,12 @@ def prepare(bare, main, tip, report):
 
         def blob(commit):
             entry = git("ls-tree", commit, "--", "BACKLOG.md")
-            require(entry.startswith(b"100644 blob "))
+            require(entry.startswith(b"100644 blob "), "expected a regular backlog file")
             return lines_of(git("cat-file", "blob", commit + ":BACKLOG.md"))
 
         def delta(left, right):
             files = git("diff", "--no-renames", "--name-only", "-z", left, right, "--")
-            require(files in (b"", b"BACKLOG.md\0"))
+            require(files in (b"", b"BACKLOG.md\0"), "expected only BACKLOG.md")
             return additions(blob(left), blob(right))
 
         require(git("rev-parse", "--is-shallow-repository").strip() == b"false")
@@ -103,7 +109,11 @@ def prepare(bare, main, tip, report):
             if not entry or entry in seen:
                 continue
             seen.add(entry)
-            for line in blob(commit.decode()):
+            # Old executable files are data for deduplication only. The
+            # merge base, candidate and current tree still require 100644.
+            require(entry.startswith((b"100644 blob ", b"100755 blob ")),
+                    "cannot verify backlog history")
+            for line in lines_of(git("cat-file", "blob", entry.split()[2].decode())):
                 task = re.match(r"^[ \t]*[-+*][ \t]+\[[ xX]\][ \t]+(.+)", line)
                 if task:
                     known.add(task[1].strip())
