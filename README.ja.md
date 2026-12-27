@@ -6,8 +6,20 @@ AI のコーディングエージェントが、バックログから1項目を�
 **人を挟まずに本番へデプロイする**ための無人のループ。push・デプロイ・「何を出してよいか」の判断といった危険な部分は、
 エージェントの手の届かないホスト側に置く。
 
-POSIX シェルのスクリプトと systemd のユニットだけでできている。開発コンテナと本番が同じ小さな VM に同居する実際の環境から切り出したもので、
+POSIX シェルのスクリプト、systemd のユニット、Python の起動コマンド1つ（標準ライブラリだけ）でできている。開発コンテナと本番が同じ小さな VM に同居する実際の環境から切り出したもので、
 その環境では、一連の流れが人の操作なしで最後まで通っている。
+
+準備と登録が済めば、ホストのコマンド1つで、隔離した新しいコンテナの中でループを動かせる。
+
+```sh
+./run.sh --list-projects                                # 登録済みのプロジェクト
+./run.sh --project myapp --agent codex --check          # 確認だけ。コンテナもデプロイもなし
+./run.sh --project myapp --agent codex --cycles 1       # バックログの1項目を実装・検証してデプロイする
+```
+
+初めて使うときは、まず[危険性](#最初に読むこと-危険性)を読む。次に[ホスト側を入れ](#インストール要約)、
+[Codex](docs/codex.ja.md) か [Claude Code](docs/claude.ja.md) の開発コンテナを用意し、
+[プロジェクトを登録する](#複数のプロジェクトを使い分ける---project)。
 
 `AUTOLOOP_CYCLE_CMD` で Claude Code と OpenAI Codex CLI を切り替えられる。Codex は ChatGPT アカウントで
 認証し、`codex exec` で動かす。[Oracle Linux 8/9・OCI Ampere ARM64 での導入手順](docs/codex.ja.md)（[英語版](docs/codex.md)）。
@@ -36,7 +48,8 @@ Claude Code も Codex と同じラッパーで動かせる。Git・`BACKLOG.md`�
 
 ### 止め方
 
-- ループ（コンテナ内）: そのターミナルで `Ctrl+C`。失敗・`needs-human`・`MAX_CYCLES` でも自分で止まる。
+- ループ: 起動したターミナルで `Ctrl+C`。`run.sh` ならホスト側（コンテナも片付ける）、`autoloop.sh` ならコンテナの中。
+  失敗・`needs-human`・回数の上限でも自分で止まる。すでに書かれた request は、ホストがそのまま処理する。
 - ホスト（そのプロジェクトのデプロイをすべて止める。書かれた request も処理しない）:
   ```
   systemctl --user disable --now autodeploy@myapp.path autodeploy@myapp.timer
@@ -55,6 +68,9 @@ Claude Code も Codex と同じラッパーで動かせる。Git・`BACKLOG.md`�
 ---
 
 ## 何をするものか
+
+ループは必ず開発コンテナの中で動く。ホストの `run.sh` から始めると、コンテナの作成、隔離とログインの確認、終了後の
+片付けまで行う。自分で用意したコンテナの中で `autoloop.sh` を直接動かすこともできる。
 
 ```
  開発コンテナ(エージェント。docker.sock も git の認証情報もない)    ホスト(systemd --user)
@@ -136,8 +152,9 @@ request はループが自分で検証を通してから書く。
 | gitleaks | **v8.30.1**（`GITLEAKS_IMAGE` で固定。このスクリプトで使ってきた版） | ホストが push の前に履歴を調べる。コンテナの検証スクリプトでも `gitleaks git` を実行する |
 | Docker | **BuildKit**（23.0 から既定）と **Compose v2**（`docker compose`）が使える Docker Engine | Dockerfile の `RUN --network=none` には BuildKit が要る。例のデプロイは `docker compose` を使う。gitleaks は `docker run` で動かす |
 | Podman（Docker の代わり） | 試していない | `GITLEAKS_CMD`（`GITLEAKS_CMD <bare> <SHA>` で呼ばれるラッパー）と `PRUNE_CMD`（例: `podman image prune -f`）を設定し、デプロイコマンドで `podman compose` を使う。使う podman/buildah の版が `RUN --network=none` に従うかを確かめる |
+| `run.sh`（使う場合） | ホストに Python **3.9 以上**、`/var/run/docker.sock` で動く Docker Engine **29** | ホストからループを始めるときだけ要る。Python の追加パッケージは要らない |
 | ほかのホストのツール | `flock`（util-linux）。ホストに `jq` は要らない | |
-| 開発コンテナ | エージェントの CLI、git、`jq`、gitleaks（同じ版）、QA の例には node 18 以上 | ループとテストは `jq` を使う。テストは git 2.39.5・node 22 で通している |
+| 開発コンテナ | エージェントの CLI、git、`jq`、`flock`、gitleaks（同じ版）、QA の例には node 18 以上。`run.sh` と Codex・Claude のラッパーには `python3` | ループとテストは `jq` を使う。テストは git 2.39.5・node 22 で通している |
 
 - 作業フォルダはホストからバインドマウントし、uid をホストのユーザーとそろえる。**docker のソケットと git の認証情報は、コンテナに入れない。**
 - リポジトリには、書き込み権限付きの deploy key を1つ（リポジトリごとに別。ホストにだけ置く）。
@@ -166,8 +183,9 @@ systemctl --user daemon-reload
 systemctl --user enable --now autodeploy@$N.path autodeploy@$N.timer
 ```
 
-開発コンテナでは、プロジェクトに `.autoloop/config` と `.autoloop/verify.sh` を置き、
-tmux の中で `MAX_CYCLES=1 container/autoloop.sh` から始める（[docs/container.md](docs/container.md)）。
+そのあとプロジェクトに `.autoloop/config` と `.autoloop/verify.sh` を置き、1サイクルから始める。ホストから `run.sh` で
+起動するか（次の節）、開発コンテナの tmux の中で `MAX_CYCLES=1 container/autoloop.sh` を実行する
+（[docs/container.md](docs/container.md)）。
 
 ## ホストから開発ループを起動する
 
@@ -215,6 +233,10 @@ SELinux 環境では Docker の SELinux 連携を有効にする。[準備手順
 両方とも container_file_t で同一の専用カテゴリ対（例 `s0:c100,c200`）が必要。
 起動時は読み取った値を `--security-opt label=level:s0:c100,c200` の形式で渡す。
 ラベルは変更しない。不一致時は停止し、準備時の構成を見直す。
+
+**tmux の中で実行する。** SSH が切れるとループも止まる。`starting <agent>` のあとは、終わるまで画面に何も出ない。
+途中経過は、表示された非公開ログのパスを `tail -f` で見る。`--timeout` は全サイクルの合計なので、`--cycles` を増やす
+ときは一緒に延ばす。1サイクルで、エージェントに最長900秒、デプロイ結果の待ちに最長1200秒、ほかに検証の時間がかかる。
 
 両領域をロックして専用コンテナで隔離と認証を確認する。既定は1回、後片付けを
 除く制限時間は3600秒。終了時に主な停止理由と退避記録を表示する。
@@ -338,8 +360,10 @@ SELinux 環境では、新しい workspace と state を1つの準備用コン�
 | `AUTOLOOP_GUARD_CLAUDE_JSON` | | `~/.claude.json` の権限に関わる項目も比べる（既定 `yes`） |
 | `AUTOLOOP_GUARD_CODEX` | | ラッパー方式（`codex-cycle.sh`）を使う。エージェントのポリシーファイルを監視し、ループの診断を固定文言にする（既定 `no`、Codex と Claude のラッパーの例では有効） |
 | `AUTOLOOP_AGENT` | | ラッパー方式のエージェント: `codex`（既定）か `claude` |
+| `AUTOLOOP_CODEX_ISOLATION` | ラッパー方式 | `docker` を指定する。隔離したコンテナの中だけで動かすことの確認（両エージェント共通） |
+| `AUTOLOOP_CODEX_TIMEOUT` | | ラッパー方式で、エージェント1回の実行の上限秒数（両エージェント共通。既定 900） |
 | `AUTOLOOP_NAME` / `AUTOLOOP_BRANCH` | | メッセージに出す名前 / ブランチ（既定 `main`） |
-| `MAX_CYCLES` `RESULT_TIMEOUT` `POLL` | | 環境変数（または設定の `AUTOLOOP_*`）。既定は 5 サイクル・1200 秒・10 秒 |
+| `MAX_CYCLES` `RESULT_TIMEOUT` `POLL` | | 環境変数（または設定の `AUTOLOOP_*`）。既定は 5 サイクル・1200 秒・10 秒。`run.sh` では回数を `--cycles` で指定し、ほかの2つは設定に書く |
 
 設定ファイル自身と `autoloop.sh` 自身は、一覧に関わらず必ず見張る。
 
