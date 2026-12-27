@@ -1,5 +1,6 @@
 """Exercise the real launcher and its shell checks, without a Docker daemon."""
 import fcntl
+import json
 import runpy
 from unittest.mock import patch
 import os
@@ -19,13 +20,29 @@ import json, os, sys, time
 from pathlib import Path
 cmd, *args = sys.argv[3:]
 assert sys.argv[1:3] == ["--host", "unix:///var/run/docker.sock"]
-work = os.environ["APP_WORKSPACE"]
-home = os.environ["PROFILE"]
 cid = "a" * 64
+image = "sha256:" + "b" * 64
+# Mount sources come from the create arguments, never from this environment.
+saved = Path(os.environ["LOG"] + ".mounts")
+if cmd == "create":
+    mounts = [dict(part.split("=", 1) for part in args[i+1].split(",")) for i, a in enumerate(args) if a == "--mount"]
+    saved.write_text(json.dumps({m["dst"]: m["src"] for m in mounts}))
+sources = json.loads(saved.read_text()) if saved.exists() else {}
+work = sources.get("/workspace", "")
+home = sources.get("/home/codex", sources.get("/home/agent", ""))
 case = os.getenv("CASE")
 print("secret-marker", file=sys.stderr)
 if cmd == "info":
+    if case == "daemon":
+        sys.exit(1)
     print('["name=seccomp"]')
+    sys.exit(0)
+if cmd == "image":
+    assert args == ["inspect", image], args
+    if case == "noimage":
+        sys.exit(1)
+    volumes = {"/data": {}} if case == "volume" else None
+    print(json.dumps([dict(Id=image, Os="linux", Config=dict(Volumes=volumes))]))
     sys.exit(0)
 if cmd != "create":
     assert cid in args
@@ -51,6 +68,7 @@ if cmd == "create":
     assert args[-2] == "sha256:" + "b"*64
     label = next(arg for arg in args if arg.startswith("autoloop.run="))
     Path(work, "label").write_text(label)
+    Path(os.environ["LOG"] + ".create").write_text(json.dumps(args))
     if case == "slow":
         time.sleep(15)
     if case == "create":
@@ -58,8 +76,7 @@ if cmd == "create":
     Path(work, "pgid").unlink(missing_ok=True)
     print(cid)
 elif cmd == "inspect":
-    mounts = [dict(Type="bind", Source=src, Destination=dst, RW=True)
-              for src, dst in [(work, "/workspace"), (home, "/home/codex" if os.environ["EXPECTED"] == "codex" else "/home/agent")]]
+    mounts = [dict(Type="bind", Source=src, Destination=dst, RW=True) for dst, src in sources.items()]
     if case == "mount":
         mounts[0]["Source"] = "/"
     print(json.dumps([dict(Id=cid, Image="sha256:"+"b"*64, State=dict(Status="created"),
@@ -99,8 +116,9 @@ class Labels(unittest.TestCase):
     def test_root_skips_only_launcher_fixtures(self):
         with patch("os.getuid", return_value=0):
             suite = runpy.run_path(str(Path(__file__).resolve()))
-        self.assertTrue(suite["Launch"].__unittest_skip__)
-        self.assertIn("non-root", suite["Launch"].__unittest_skip_why__)
+        for name in ("Launch", "Projects"):
+            self.assertTrue(suite[name].__unittest_skip__)
+            self.assertIn("non-root", suite[name].__unittest_skip_why__)
 
     def test_docs(self):
         for suffix in (".md", ".ja.md"):
@@ -111,12 +129,79 @@ class Labels(unittest.TestCase):
             self.assertIn("3.9", (ROOT / ("README" + suffix)).read_text())
 
 
-@unittest.skipIf(os.getuid() == 0 or os.getgid() == 0, "launcher requires non-root UID and GID")
-class Launch(unittest.TestCase):
+class ProjectFiles(unittest.TestCase):
+    """Parsing rules, without a file system or Docker."""
+    @classmethod
+    def setUpClass(cls):
+        cls.mod = runpy.run_path(str(ROOT / "host/bin/launch.py"))
+
+    def refuse(self, text, message=""):
+        with self.assertRaisesRegex(self.mod["Failure"], message):
+            self.mod["parse_project"](text)
+
+    def test_example(self):
+        text = (ROOT / "host/config/project.example.json").read_text()
+        self.refuse(text, "image ID")
+        text = text.replace("REPLACE_WITH_THE_64_HEX_DIGITS_OF_YOUR_REVIEWED_IMAGE", "b" * 64)
+        self.assertEqual(set(self.mod["parse_project"](text)), {"codex", "claude"})
+
+    def test_strict_json(self):
+        good = {"workspace": "/w", "state": "/s", "image": IMAGE}
+        one = json.dumps(good)
+        for text, message in (
+                ("", "invalid JSON"), ("{", "invalid JSON"), ('{"codex": NaN}', "invalid JSON"),
+                ("[" * 100000, "invalid JSON"), ("[]", "expected an object"), ("{}", "expected an object"),
+                (f'{{"codex": {one}, "codex": {one}}}', "duplicate key"),
+                (f'{{"codex": {one[:-1]}, "state": "/x"}}}}', "duplicate key"),
+                (f'{{"gemini": {one}}}', "unknown setting"),
+                (json.dumps({"codex": dict(good, api_key="secret-marker")}), "needs exactly"),
+                (json.dumps({"codex": {"workspace": "/w", "state": "/s"}}), "needs exactly"),
+                (json.dumps({"codex": "text"}), "needs exactly")):
+            with self.subTest(text=text[:60]):
+                self.refuse(text, message)
+        with self.assertRaises(self.mod["Failure"]) as caught:
+            self.mod["parse_project"](json.dumps({"codex": dict(good, secret_marker="secret-marker")}))
+        self.assertNotIn("secret", str(caught.exception))
+
+    def test_values_are_plain_paths(self):
+        for path in ("relative", "~/app", "$HOME/app", "${HOME}/app", "/a/$(touch x)", "/a/`id`", "/a;b", "/a b",
+                     "/a,dst=/etc", "/a:b", "/a/../b", "/a/", "/a//b", "//a", "/a\n", "", 7, None, ["/a"]):
+            for key in ("workspace", "state"):
+                with self.subTest(path=path, key=key):
+                    values = {"workspace": "/w", "state": "/s", "image": IMAGE, key: path}
+                    self.refuse(json.dumps({"codex": values}), f"codex.{key}")
+        for image in ("app:latest", "sha256:" + "b" * 63, IMAGE + " --privileged", IMAGE.upper()):
+            self.refuse(json.dumps({"codex": {"workspace": "/w", "state": "/s", "image": image}}), "image ID")
+
+    def test_static_repo(self):
+        repo = self.mod["static_repo"]
+        home = str(Path.home())
+        for line, value in (("REPO=/srv/app", "/srv/app"), ("REPO=$HOME/app", home + "/app"),
+                            ('REPO="${HOME}/app"  # dev', home + "/app"), ("  REPO=/a\n# REPO=/b", "/a")):
+            self.assertEqual(repo("PROD=/p\n" + line + "\nALLOW=x\n"), value)
+        for text in ("", "REPO=~/app", "REPO='$HOME/app'", "REPO=$(pwd)", "REPO=/a\nREPO=/b", "REPO=/a; id",
+                     "if x; then REPO=/a; fi", "N=app\nREPO=$HOME/$N", "REPO=/a\nREPO+=b", 'REPO="/a'):
+            with self.subTest(text=text):
+                self.assertIsNone(repo(text))
+
+    def test_docs(self):
+        for name in ("README", "docs/codex", "docs/claude"):
+            for suffix in (".md", ".ja.md"):
+                text = (ROOT / (name + suffix)).read_text()
+                self.assertTrue("--project" in text and "~/.config/autoloop/projects" in text, name + suffix)
+        for suffix in (".md", ".ja.md"):  # switching agents changes a file that needs a human review
+            text = (ROOT / ("README" + suffix)).read_text().split("#### ")
+            section = next(part for part in text if "take turns" in part or "交代で使う" in part)
+            self.assertIn("--reviewed <SHA>", section)
+            self.assertIn("needs-human", section)
+
+
+class Fixture(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         base = Path(tmp.name)
+        self.base = base
         self.log = base / "log"
         host = base / "host"
         host.mkdir()
@@ -127,7 +212,7 @@ class Launch(unittest.TestCase):
         self.control.mkdir(parents=True)
         (work / ".git").mkdir()
         self.env = dict(os.environ, PATH=f"{base}:{os.environ['PATH']}", LOG=str(self.log),
-                        HOME=str(host), PROFILE=str(self.home), APP_WORKSPACE=str(work), CASE="ok")
+                        HOME=str(host), APP_WORKSPACE=str(work), CASE="ok")
         for agent in ("codex", "claude"):
             self.env[f"AUTOLOOP_{agent.upper()}_STATE"] = str(self.home)
             self.env[f"AUTOLOOP_{agent.upper()}_IMAGE"] = IMAGE
@@ -174,6 +259,9 @@ exit "${RESULT:-0}"
         self.assertNotIn("secret-marker", output)
         return output
 
+
+@unittest.skipIf(os.getuid() == 0 or os.getgid() == 0, "launcher requires non-root UID and GID")
+class Launch(Fixture):
     def test_loop_restores_signals(self):
         (self.control / "autoloop.sh").write_text('cat /proc/$$/status > "$HOME/status"\n')
         self.expect(0)
@@ -293,6 +381,360 @@ exit "${RESULT:-0}"
         self.env["RESULT"] = "17"
         self.expect(17)
         self.assertTrue(self.log.read_text().endswith("loop\nstop\nrm\n"))
+
+
+@unittest.skipIf(os.getuid() == 0 or os.getgid() == 0, "launcher requires non-root UID and GID")
+class Projects(Fixture):
+    """Named projects. The stale environment of another project stays set in every test."""
+
+    def setUp(self):
+        super().setUp()
+        self.host = Path(self.env["HOME"])
+        self.folder = self.host / ".config/autoloop/projects"
+        self.folder.mkdir(parents=True)
+        for path in (self.folder, self.folder.parent):
+            path.chmod(0o700)
+        self.stale = [self.env["APP_WORKSPACE"], str(self.home)]
+        self.config = {}
+        for project, agents in (("myapp", ("codex", "claude")), ("another-app", ("codex",))):
+            self.config[project] = {agent: self.tree(project, agent) for agent in agents}
+            self.save(project)
+
+    def tree(self, project, agent):
+        work, home = self.base / f"{project}-{agent}", self.base / f"{project}-{agent}-home"
+        shutil.copytree(self.control.parent, work)
+        shutil.copytree(self.home, home)
+        home.chmod(0o700)
+        shutil.copy(ROOT / f"container/config.{agent}.example", work / ".autoloop/config")
+        return {"workspace": str(work), "state": str(home), "image": IMAGE}
+
+    def save(self, project, text=None):
+        path = self.folder / f"{project}.json"
+        path.write_text(json.dumps(self.config[project]) if text is None else text)
+        path.chmod(0o600)
+        return path
+
+    def deploy(self, name, repo):
+        path = self.host / ".config/autodeploy"
+        path.mkdir(exist_ok=True)
+        path.chmod(0o700)
+        (path / f"{name}.conf").write_text(f"REPO={repo}\ntouch {self.base}/sourced\n")
+        (path / f"{name}.conf").chmod(0o600)
+
+    def cli(self, *args):
+        self.env["EXPECTED"] = "claude" if "claude" in args else "codex"
+        done = subprocess.run([ROOT / "run.sh", *args], env=self.env, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, text=True, timeout=30)
+        self.assertNotIn("secret-marker", done.stdout)
+        self.assertFalse((self.base / "sourced").exists())
+        return done.returncode, done.stdout
+
+    def start(self, project, agent="codex"):
+        return self.cli("--project", project, "--agent", agent, "--cycles", "3", "--timeout", "20")
+
+    def refuse(self, message, project="myapp", agent="codex"):
+        """Both a launch and --check stop, and no container is created."""
+        code, output = self.start(project, agent)
+        self.assertEqual(code, 1, output)
+        self.assertIn(message, output)
+        code, output = self.cli("--project", project, "--agent", agent, "--check")
+        self.assertEqual(code, 1, output)
+        self.assertIn(message, output)
+        self.assertIn("Result: NOT READY", output)
+        self.assertFalse(self.log.exists(), "a container command ran")
+
+    def snapshot(self):
+        return {str(path): (path.lstat().st_mtime_ns, path.lstat().st_ctime_ns)
+                for path in self.base.rglob("*") if self.host not in path.parents}
+
+    def test_switch_projects(self):
+        for project, agent in (("myapp", "codex"), ("myapp", "claude"), ("another-app", "codex")):
+            with self.subTest(project=project, agent=agent):
+                code, output = self.start(project, agent)
+                self.assertEqual(code, 0, output)
+                self.assertIn(f"autoloop: project {project}\n", output)
+                mounts = json.loads(Path(str(self.log) + ".mounts").read_text())
+                expected = self.config[project][agent]
+                self.assertEqual(sorted(mounts.values()), sorted([expected["workspace"], expected["state"]]))
+                created = json.loads(Path(str(self.log) + ".create").read_text())
+                self.assertIn(f"autoloop.project={project}", created)
+                self.assertNotIn(str(self.host), " ".join(created))
+
+    def test_no_fallback_to_environment(self):
+        del self.config["myapp"]["claude"]
+        self.save("myapp")
+        self.refuse("project myapp has no claude settings", agent="claude")
+        del self.config["myapp"]["codex"]["state"]
+        self.save("myapp")
+        self.refuse("codex needs exactly")
+        self.refuse("project missing is not configured", project="missing")
+
+    def test_environment_mode_ignores_projects(self):
+        self.save("myapp", "{broken")
+        code, output = self.cli("--agent", "codex", "--cycles", "3", "--timeout", "20")
+        self.assertEqual(code, 0, output)
+        self.assertNotIn("project", output)
+        mounts = json.loads(Path(str(self.log) + ".mounts").read_text())
+        self.assertEqual(sorted(mounts.values()), sorted(self.stale))
+        self.assertNotIn("autoloop.project", Path(str(self.log) + ".create").read_text())
+
+    def test_bad_names_and_options(self):
+        for name in ("", "..", "../myapp", "a/b", "/etc/passwd", "My", "a.b", "-a", "a b", "a\n", "a" * 65, "ä"):
+            with self.subTest(name=name):
+                code, _ = self.cli(f"--project={name}", "--agent", "codex")
+                self.assertEqual(code, 2)
+        for args in (("--project", "myapp"), ("--check",), (), ("--list-projects", "--agent", "codex"),
+                     ("--list-projects", "--project", "myapp"), ("--list-projects", "--check")):
+            self.assertEqual(self.cli(*args)[0], 2)
+        self.assertFalse(self.log.exists())
+
+    def test_links_and_file_types(self):
+        path = self.folder / "myapp.json"
+        real = self.base / "real.json"
+        path.rename(real)
+        path.symlink_to(real)
+        self.refuse("links are refused")
+        path.unlink()
+        os.link(real, path)
+        self.refuse("not a private regular file")
+        path.unlink()
+        os.mkfifo(path, 0o600)
+        self.refuse("not a private regular file")
+        path.unlink()
+        path.mkdir(mode=0o700)
+        self.refuse("not a private regular file")
+
+    def test_linked_directories(self):
+        for path in (self.folder, self.folder.parent, self.folder.parent.parent):
+            with self.subTest(path=path.name):
+                real = self.base / "moved"
+                path.rename(real)
+                path.symlink_to(real)
+                self.refuse("without links")
+                path.unlink()
+                real.rename(path)
+
+    def test_permissions(self):
+        for path, mode, good in ((self.folder / "myapp.json", 0o640, 0o600), (self.folder / "myapp.json", 0o604, 0o600),
+                                 (self.folder, 0o750, 0o700), (self.folder.parent, 0o711, 0o700),
+                                 (self.folder.parent.parent, 0o775, 0o755), (self.host, 0o777, 0o755)):
+            with self.subTest(path=path.name, mode=oct(mode)):
+                path.chmod(mode)
+                self.refuse("private regular file" if path.suffix else "unsafe owner or permissions")
+                path.chmod(good)
+        self.assertEqual(self.start("myapp")[0], 0)
+
+    def test_owner(self):
+        mod = runpy.run_path(str(ROOT / "host/bin/launch.py"))
+        with patch.dict(os.environ, HOME=str(self.host)):
+            os.close(mod["open_projects"]())
+            folder = os.open(self.folder, os.O_DIRECTORY)
+            self.addCleanup(os.close, folder)
+            with patch("os.getuid", return_value=os.getuid() + 1):
+                with self.assertRaisesRegex(mod["Failure"], "unsafe owner"):
+                    mod["open_projects"]()
+                with self.assertRaisesRegex(mod["Failure"], "file we own"):
+                    mod["read_project"](folder, "myapp")
+
+    def test_swap_after_open(self):
+        """A replaced directory or file does not reach an already checked read."""
+        mod = runpy.run_path(str(ROOT / "host/bin/launch.py"))
+        with patch.dict(os.environ, HOME=str(self.host)):
+            folder = mod["open_projects"]()
+        self.addCleanup(os.close, folder)
+        self.folder.rename(self.base / "old")
+        self.folder.mkdir()
+        (self.folder / "myapp.json").write_text('{"codex": "swapped"}')
+        self.assertEqual(mod["read_project"](folder, "myapp"), self.config["myapp"])
+        read = os.fdopen
+
+        def swap(fd, *args):
+            new = self.base / "new"
+            new.write_text("swapped")
+            new.rename(self.base / "old/myapp.json")
+            return read(fd, *args)
+
+        with patch("os.fdopen", side_effect=swap):
+            self.assertEqual(mod["read_project"](folder, "myapp"), self.config["myapp"])
+        self.assertEqual((self.base / "old/myapp.json").read_text(), "swapped")
+
+    def test_large_and_binary(self):
+        self.save("myapp", " " * 65537)
+        self.refuse("too large")
+        (self.folder / "myapp.json").write_bytes(b"\xff\xfe{")
+        self.refuse("cannot read the file")
+
+    def test_settings_never_run_commands(self):
+        marker = self.base / "ran"
+        for value in (f"$(touch {marker})", f"/x;touch {marker}", f"`touch {marker}`", f"/x,dst=/y"):
+            for key in ("workspace", "state", "image"):
+                settings = dict(self.config["myapp"]["codex"], **{key: value})
+                self.save("myapp", json.dumps({"codex": settings}))
+                self.refuse(f"codex.{key}")
+        self.assertFalse(marker.exists())
+
+    def test_shared_directories(self):
+        mine = self.config["myapp"]["codex"]
+        other = self.config["another-app"]["codex"]
+        for key, value in (("workspace", other["workspace"]), ("state", other["state"]), ("state", other["workspace"]),
+                           ("workspace", other["workspace"] + "/.autoloop")):
+            with self.subTest(key=key, value=value):
+                self.save("myapp", json.dumps({"codex": dict(mine, **{key: value})}))
+                self.refuse(f"codex.{key} overlaps another-app")
+        alias = self.base / "alias"
+        alias.symlink_to(other["state"])
+        self.save("myapp", json.dumps({"codex": dict(mine, state=str(alias))}))
+        self.refuse("overlaps another-app")
+        inside = Path(mine["workspace"]) / "home"
+        inside.mkdir(mode=0o700)
+        self.save("myapp", json.dumps({"codex": dict(mine, state=str(inside))}))
+        self.refuse("overlapping mounts")
+
+    def test_agents_of_one_project(self):
+        both = self.config["myapp"]
+        both["claude"]["state"] = both["codex"]["state"]
+        self.save("myapp")
+        self.refuse("codex.state overlaps myapp: claude.state")
+        both["claude"]["state"] = both["claude"]["workspace"] + "-home"
+        both["claude"]["workspace"] = both["codex"]["workspace"]
+        self.save("myapp")
+        self.assertEqual(self.start("myapp")[0], 0)
+        # One shared workspace is configured for one agent at a time.
+        code, output = self.start("myapp", "claude")
+        self.assertEqual(code, 1)
+        self.assertIn("agent config", output)
+
+    def test_other_project_must_be_readable(self):
+        self.save("another-app", "{broken")
+        self.refuse("project another-app: invalid JSON")
+        self.save("another-app")
+        (self.folder / "Bad.json").write_text("{}")
+        self.refuse("invalid project names")
+
+    def test_configuration_is_never_mounted(self):
+        inside = self.folder / "state"
+        shutil.copytree(self.home, inside)
+        inside.chmod(0o700)
+        self.save("myapp", json.dumps({"codex": dict(self.config["myapp"]["codex"], state=str(inside))}))
+        self.refuse("host configuration must stay outside")
+
+    def test_deploy_service_must_match(self):
+        work = self.config["myapp"]["codex"]["workspace"]
+        for name in ("myapp", "myapp-codex"):
+            self.deploy(name, work)
+            code, output = self.cli("--project", "myapp", "--agent", "codex", "--check")
+            self.assertEqual(code, 0, output)
+            self.assertIn("Deployment: PASS\n", output)
+            code, output = self.start("myapp")
+            self.assertEqual(code, 0, output)
+            self.assertNotIn("no deploy config", output)
+            self.log.unlink()
+            (self.host / f".config/autodeploy/{name}.conf").unlink()
+        self.deploy("another-app", work)
+        self.refuse("belongs to deploy service another-app")
+        self.deploy("myapp", work)
+        self.refuse("several deploy services")
+
+    def accept(self, deployment, agent="codex"):
+        """--check and a launch both go ahead, with the given deployment line."""
+        code, output = self.cli("--project", "myapp", "--agent", agent, "--check")
+        self.assertEqual(code, 0, output)
+        self.assertIn(f"Deployment: {deployment}", output)
+        code, output = self.start("myapp", agent)
+        self.assertEqual(code, 0, output)
+        self.assertEqual("no deploy config could be matched" in output, deployment != "PASS\n")
+        self.log.unlink()
+
+    def test_known_deploy_mismatch(self):
+        """A readable service that watches another workspace would leave the request unanswered."""
+        elsewhere = self.base / "elsewhere"
+        self.deploy("myapp", elsewhere)
+        self.refuse("another REPO is set in: myapp)")
+        self.deploy("another-app", self.config["another-app"]["codex"]["workspace"])
+        self.refuse("another REPO is set in: myapp)")
+        self.deploy("myapp-codex", elsewhere)
+        self.refuse("another REPO is set in: myapp, myapp-codex)")
+        # Either allowed name is enough.
+        self.deploy("myapp-codex", self.config["myapp"]["codex"]["workspace"])
+        self.accept("PASS\n")
+
+    def test_deploy_service_per_agent(self):
+        self.deploy("myapp", self.config["myapp"]["codex"]["workspace"])
+        self.accept("PASS\n")
+        self.refuse("another REPO is set in: myapp)", agent="claude")
+        self.deploy("myapp-claude", self.config["myapp"]["claude"]["workspace"])
+        self.accept("PASS\n", agent="claude")
+        self.accept("PASS\n")
+
+    def test_unknown_deploy_service(self):
+        self.accept("NOT CHECKED")  # no deploy directory
+        self.deploy("another-app", self.config["another-app"]["codex"]["workspace"])
+        self.accept("NOT CHECKED")  # only services of other projects
+        self.deploy("myapp", "$(pwd)")
+        self.accept("NOT CHECKED")
+        # One unreadable candidate could still be the right one.
+        self.deploy("myapp-codex", self.base / "elsewhere")
+        self.accept("NOT CHECKED")
+        self.deploy("myapp", self.base / "elsewhere")
+        (self.host / ".config/autodeploy/myapp.conf").chmod(0o620)
+        self.accept("NOT CHECKED")
+
+    def test_in_use(self):
+        for key in ("workspace", "state"):
+            fd = os.open(self.config["myapp"]["codex"][key], os.O_DIRECTORY)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            self.refuse("in use")
+            os.close(fd)
+
+    def test_list(self):
+        code, output = self.cli("--list-projects")
+        self.assertEqual(code, 0, output)
+        self.assertEqual([line.split() for line in output.splitlines()],
+                         [["PROJECT", "AGENTS"], ["another-app", "codex"], ["myapp", "codex,claude"]])
+        self.save("another-app", "{broken")
+        code, output = self.cli("--list-projects")
+        self.assertEqual(code, 1)
+        self.assertIn("INVALID", output)
+        self.assertIn("codex,claude", output)
+        self.assertNotIn(str(self.base), output)
+        shutil.rmtree(self.folder)
+        code, output = self.cli("--list-projects")
+        self.assertEqual(code, 1)
+        self.assertIn("create ~/.config/autoloop/projects", output)
+        self.assertFalse(self.log.exists())
+
+    def test_check_changes_nothing(self):
+        work = Path(self.config["myapp"]["codex"]["workspace"])
+        (work / ".deploy").mkdir()
+        (work / ".deploy/request").write_text("pending")
+        before = self.snapshot()
+        code, output = self.cli("--project", "myapp", "--agent", "codex", "--check")
+        self.assertEqual(code, 0, output)
+        self.assertEqual(self.snapshot(), before)
+        self.assertFalse(self.log.exists())
+        for line in ("Project: myapp", "Agent: codex", "Config: PASS", "Workspace: PASS", "State: PASS", "Docker: PASS",
+                     "Image: PASS", "Authentication: NOT CHECKED", "Result: READY FOR LAUNCH"):
+            self.assertIn(line, output.splitlines())
+        self.assertRegex(output, r"SELinux: (NOT APPLICABLE|FAIL)")
+        self.assertRegex(output, r"Isolation: NOT CHECKED")
+        self.assertNotIn(str(self.base), output)
+
+    def test_check_reports_failures(self):
+        for case, line in (("noimage", "Image: FAIL"), ("volume", "Image: FAIL (the image declares extra volumes)"),
+                           ("daemon", "Docker: FAIL")):
+            self.env["CASE"] = case
+            code, output = self.cli("--project", "myapp", "--agent", "codex", "--check")
+            self.assertEqual(code, 1)
+            self.assertIn(line, output)
+            self.assertIn("Result: NOT READY", output)
+        self.assertIn("Image: NOT CHECKED", output)
+        self.assertFalse(self.log.exists())
+
+    def test_check_environment(self):
+        code, output = self.cli("--agent", "codex", "--check")
+        self.assertEqual(code, 0, output)
+        self.assertIn("Project: (environment)", output)
+        self.assertFalse(self.log.exists())
 
 
 if __name__ == "__main__":

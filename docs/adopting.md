@@ -67,6 +67,8 @@ Do not put project values into the generic files. Change them here and copy them
 
 ## Several projects on one host
 
+- Start each loop with `./run.sh --project <name>` instead of switching environment variables ([README](../README.md#several-projects---project)).
+  Use the same name for the project file and the deploy service.
 - Locks and attempt counters are per project (`~/.local/state/autodeploy/<name>/`). Builds share CPU, memory and
   docker's disk, so on a small host do not run several loops at once.
 - `MIN_FREE_KB` is per project, but docker's disk is shared; use similar values everywhere.

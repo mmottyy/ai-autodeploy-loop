@@ -16,6 +16,7 @@ This replaces the older skill mode (`examples/claude-code/autocycle.md`), where 
    - `examples/codex/autocycle.md` → `.autoloop/autocycle.md` (the prompt is agent-neutral)
    - `examples/codex/AGENTS.md` → `AGENTS.md`, with your reviewed copy of the host's ALLOW/DENY/URL_CHECK_PATHS
 4. Start the loop as usual: `sh .autoloop/autoloop.sh` (copy of `container/autoloop.sh`).
+5. To start it from the host, register the workspace, state directory and image ID under `claude` in `~/.config/autoloop/projects/<name>.json`, then run `./run.sh --project <name> --agent claude --check` and the same command without `--check`. The state must not be shared with Codex. If the workspace is shared, switching agents needs a reviewed deploy of the changed `.autoloop/config`. See [Several projects](../README.md#several-projects---project).
 
 ## How Claude Code is started
 
