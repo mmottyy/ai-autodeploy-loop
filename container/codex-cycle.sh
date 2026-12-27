@@ -165,6 +165,17 @@ codex_preflight() (
   printf '%s\n' "$mcp" | jq -es 'length == 1 and .[0] == []' >/dev/null 2>&1 || exit 1
 )
 
+# Only at startup under the workspace lock. Rename even dangling links as-is.
+codex_archive_stale_request() (
+  [ -d .deploy ] && [ ! -L .deploy ] || return 1
+  [ -e .deploy/request ] || [ -L .deploy/request ] || return 0
+  stamp=$(date -u +%Y%m%dT%H%M%SZ) || return 1
+  archive=.deploy/request-stale-$stamp-$$
+  # GNU mv -n can return success on a collision.
+  mv -nT -- .deploy/request "$archive" && codex_request_absent || return 1
+  log "archived startup request as $archive"
+)
+
 codex_request_absent() {
   [ -d .deploy ] && [ ! -L .deploy ] &&
     [ ! -e .deploy/request ] && [ ! -L .deploy/request ]
