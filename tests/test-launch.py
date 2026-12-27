@@ -2,7 +2,7 @@
 import fcntl
 import json
 import runpy
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 import os
 from pathlib import Path
 import shutil
@@ -112,6 +112,24 @@ class Labels(unittest.TestCase):
         with patch.object(Path, "exists", return_value=False), patch("os.getxattr") as read:
             self.assertEqual(flags([], [8, 9]), [])
             read.assert_not_called()
+
+    def test_sync_grace_period(self):
+        stop = runpy.run_path(str(ROOT / "host/bin/launch.py"))["stop_sync"]
+        proc = Mock(pid=123)
+        proc.poll.return_value = None
+        proc.wait.side_effect = [subprocess.TimeoutExpired("sync", 300), -9]
+        with patch("signal.signal") as change, patch("os.killpg") as send:
+            stop(proc)
+        for sig in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
+            change.assert_any_call(sig, signal.SIG_IGN)
+        self.assertEqual(send.call_args_list, [call(123, signal.SIGTERM), call(123, signal.SIGKILL)])
+        self.assertEqual(proc.wait.call_args_list, [call(timeout=300), call()])
+
+    def test_sync_does_not_print_tool_output(self):
+        reason = runpy.run_path(str(ROOT / "host/bin/launch.py"))["sync_failure"]
+        with tempfile.TemporaryFile() as log:
+            log.write(b"autodeploy[demo]: backlog sync stopped: secret-marker\n")
+            self.assertNotIn("secret-marker", reason(log, "demo"))
 
     def test_root_skips_only_launcher_fixtures(self):
         with patch("os.getuid", return_value=0):

@@ -348,21 +348,29 @@ sync_workspace() (
     --user "$(id -u):$(id -g)" -w /workspace --env HOME=/tmp \
     --mount "type=bind,src=$REPO,dst=/workspace,bind-recursive=disabled" \
     --entrypoint /bin/sh "$image" -ec '
-      test ! -L .deploy && test -d .deploy || exit 1
-      test ! -L .deploy/.codex-loop.lock
+      stop() { echo "backlog sync stopped: $1" >&2; exit 1; }
+      test ! -L .deploy && test -d .deploy || stop "invalid deployment directory"
+      test ! -L .deploy/.codex-loop.lock || stop "invalid workspace lock"
       exec 8>>.deploy/.codex-loop.lock
-      flock -n 8
-      test "$(id -u)" != 0
-      test "$(git branch --show-current)" = "$1"
-      remotes=$(git remote)
-      changes=$(git status --porcelain)
-      test -z "$remotes"
-      test -z "$changes"
-      head=$(git rev-parse HEAD)
-      case "$head" in "$2"|"$3") ;; *) exit 1 ;; esac
-      git unpack-objects -q
-      git -c core.hooksPath=/dev/null merge --ff-only "$3"
-      test "$(git rev-parse HEAD)" = "$3"
+      flock -n 8 || stop "workspace locked"
+      test "$(id -u)" != 0 || stop "root refused"
+      test "$(git branch --show-current)" = "$1" || stop "wrong workspace branch"
+      remotes=$(git remote) || stop "cannot inspect workspace"
+      changes=$(git status --porcelain) || stop "cannot inspect workspace"
+      test -z "$remotes" || stop "workspace has remotes"
+      test -z "$changes" || stop "uncommitted workspace changes"
+      head=$(git rev-parse HEAD) || stop "cannot inspect workspace"
+      case "$head" in
+        "$2"|"$3") ;;
+        *)
+          if test "$2" != "$3" && git merge-base --is-ancestor "$2" "$head"; then
+            stop "unreleased workspace commits and upstream advanced; reconcile before retrying"
+          fi
+          stop "workspace history diverged" ;;
+      esac
+      git unpack-objects -q || stop "cannot unpack backlog"
+      git -c core.hooksPath=/dev/null merge --ff-only "$3" || stop "cannot fast-forward workspace"
+      test "$(git rev-parse HEAD)" = "$3" || stop "workspace HEAD mismatch"
     ' sync "$BRANCH" "$PREV" "$SHA" <"$pack" 9>&-
 )
 
@@ -404,6 +412,9 @@ main() {
   find "$STATE_DIR" -maxdepth 1 -name 'attempts-*' -mtime +30 -exec rm -f {} + 2>/dev/null || true
 
   if [ "$MODE" = sync ]; then
+    # Defer termination until the foreground deploy has finished rollback.
+    trap 'exit 143' TERM INT HUP
+    marker=$STATE_DIR/sync-deploying
     [ "$REPO" = "$workspace" ] || finish fail "workspace mismatch"
     changes=$(git -C "$PROD" status --porcelain)
     [ -z "$changes" ] || finish fail "dirty production checkout"
@@ -489,6 +500,16 @@ main() {
   if [ "$MODE" = sync ]; then
     SHA=$(bgit rev-parse --verify "$UP_REF^{commit}")
     is_sha "$SHA" || finish fail "invalid upstream commit"
+    upstream=$SHA
+    retry=no
+    if [ -e "$marker" ] || [ -L "$marker" ]; then
+      [ -f "$marker" ] && [ ! -L "$marker" ] || finish fail "invalid sync marker"
+      SHA=$(cat "$marker")
+      if ! is_sha "$SHA" || ! bgit merge-base --is-ancestor "$SHA" "$upstream"; then
+        finish fail "invalid sync marker"
+      fi
+      retry=yes
+    fi
   elif ! bgit merge-base --is-ancestor "$UP_REF" "$SHA"; then
     finish needs-human "the remote branch has commits we do not have. Merge them in, then deploy by hand"
   fi
@@ -551,11 +572,11 @@ main() {
   fi
 
   if [ "$MODE" = sync ]; then
-    if [ "$PREV" = "$SHA" ]; then
+    if [ "$PREV" = "$SHA" ] && [ "$retry" = no ]; then
       sync_workspace
       exit 0
     fi
-    [ "$names" = BACKLOG.md ] || finish fail "expected only BACKLOG.md"
+    [ "$PREV" = "$SHA" ] || [ "$names" = BACKLOG.md ] || finish fail "expected only BACKLOG.md"
     entry=$(bgit ls-tree "$SHA" -- BACKLOG.md)
     case $entry in
       "100644 blob "*) ;;
@@ -601,6 +622,10 @@ main() {
   # 6. Push (an explicit SHA, never a force push)
   if [ "$MODE" = sync ]; then
     sync_workspace
+    # Keep this evidence across an interrupted deploy even if PROD already moved.
+    staged=$(mktemp "$STATE_DIR/sync-deploying.XXXXXXXX")
+    printf '%s\n' "$SHA" >"$staged"
+    mv -fT -- "$staged" "$marker"
   elif ! bgit push --quiet "$REMOTE" "$SHA:refs/heads/$BRANCH"; then
     finish fail "push failed"
   fi
@@ -615,6 +640,8 @@ main() {
 
   if [ "$MODE" = sync ]; then
     [ "$(git -C "$PROD" rev-parse HEAD)" = "$SHA" ] || finish fail "production HEAD mismatch"
+    rm -- "$marker"
+    [ "$upstream" = "$SHA" ] || finish fail "deployment recovered; rerun sync for newer upstream"
     log "backlog synced at $SHA"
     exit 0
   fi

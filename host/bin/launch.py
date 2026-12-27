@@ -552,6 +552,67 @@ def check(args):
     return 1 if failed else 0
 
 
+# Only render our own literals. The private log may contain arbitrary tool output.
+SYNC_REASONS = (
+    "invalid deployment directory",
+    "invalid workspace lock",
+    "workspace locked",
+    "root refused",
+    "wrong workspace branch",
+    "cannot inspect workspace",
+    "cannot inspect workspace",
+    "workspace has remotes",
+    "uncommitted workspace changes",
+    "cannot inspect workspace",
+    "unreleased workspace commits and upstream advanced; reconcile before retrying",
+    "workspace history diverged",
+    "cannot unpack backlog",
+    "cannot fast-forward workspace",
+    "workspace HEAD mismatch",
+    "deployment busy",
+    "workspace mismatch",
+    "dirty production checkout",
+    "unexpected request link",
+    "pending request",
+    "invalid sync marker",
+    "expected only BACKLOG.md",
+    "expected a regular backlog file",
+    "production HEAD mismatch",
+    "deployment recovered; rerun sync for newer upstream",
+    "deploy failed (the deploy command should have rolled back). Check journald",
+    "could not fetch the branch from the remote",
+    "gitleaks found a secret (or could not run). Nothing was pushed",
+    "files outside the allowlist changed. Review, then deploy with --reviewed",
+    "merge commits since the last deploy. Review, then deploy with --reviewed",
+)
+
+
+def sync_failure(log, service):
+    log.seek(max(0, log.tell() - 8192))
+    lines = set(log.read(8192).splitlines())
+    for reason in SYNC_REASONS:
+        message = "backlog sync stopped: " + reason
+        if message.encode() in lines or f"autodeploy[{service}]: {message}".encode() in lines:
+            return message
+    return "backlog sync failed; inspect the private log before retrying"
+
+
+def stop_sync(proc):
+    # Match the service TimeoutStopSec. Keep launcher locks during rollback.
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, signal.SIG_IGN)
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+        proc.wait(timeout=300)
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+    except ProcessLookupError:
+        proc.wait()
+
+
 def launch(args):
     target = find_target(args)
     work, state, image = target.work, target.state, target.image
@@ -620,11 +681,10 @@ def launch(args):
                     try:
                         code = proc.wait(timeout=max(0, deadline - time.monotonic()))
                     except BaseException:
-                        if proc.poll() is None:
-                            os.killpg(proc.pid, signal.SIGKILL)
+                        stop_sync(proc)
                         raise
                 if code:
-                    raise Failure("backlog sync failed; inspect the private log before retrying")
+                    raise Failure(sync_failure(log, service))
             print("autoloop: backlog synced", flush=True)
         run_id = uuid.uuid4().hex
         flags += ["--label", f"autoloop.run={run_id}", "--label", f"autoloop.agent={args.agent}"]

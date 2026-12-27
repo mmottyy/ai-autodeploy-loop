@@ -299,6 +299,19 @@ install -m 600 host/config/project.example.json ~/.config/autoloop/projects/myap
 ./run.sh --project myapp --agent codex --sync-backlog --cycles 3
 ```
 
+**Merge only while the loop is stopped and its last deployment has finished.**
+A concurrent merge can leave an unpublished workspace commit and a `needs-human` result.
+Sync stops without rewriting either history. Keep the loop stopped and preserve the local
+tip on a separate branch inside isolation. In a separate trusted clone, reconcile the
+unpublished changes with the latest upstream, review conflicts and task completion,
+test, then manually review and deploy. Once production and upstream agree, provision
+a clean remote-free workspace at that SHA and verify the configuration with `--check`
+before restarting. Never run host Git in the agent workspace.
+
+Allow up to five minutes for rollback on interruption. Leave the in-progress marker intact.
+The next sync redeploys that SHA even if production HEAD already matches, so use a deploy
+command safe to repeat. If upstream advanced further, sync stops after recovery. Sync again.
+
 Use after a reviewed squash merge changing only the root `BACKLOG.md`. No PR number
 or SHA is required. **This can deploy before agent authentication.** Ordinary launches
 skip sync. The flag requires a matching project deployment and excludes `--check`.
