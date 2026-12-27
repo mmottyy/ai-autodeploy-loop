@@ -9,6 +9,28 @@ export GIT_AUTHOR_EMAIL=test@example.invalid GIT_COMMITTER_EMAIL=test@example.in
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
 unset AUTOLOOP_CONFIG AUTOLOOP_CODEX_ISOLATION AUTOLOOP_CODEX_TIMEOUT
 
+# A collision must preserve both files, and a linked workspace must stay untouched.
+(
+  cd "$TEST_ROOT"
+  CODEX_SOURCE_ONLY=yes
+  # shellcheck disable=SC1091
+  . "$ROOT/container/codex-cycle.sh"
+  date() { echo 20260101T000000Z; }
+  log() { echo "$*"; }
+  mkdir .deploy
+  echo old >.deploy/request
+  archive=.deploy/request-stale-20260101T000000Z-$$
+  echo saved >"$archive"
+  if codex_archive_stale_request; then exit 1; fi
+  [ "$(cat "$archive")" = saved ]
+  [ "$(cat .deploy/request)" = old ]
+  mv .deploy outside
+  ln -s outside .deploy
+  if codex_archive_stale_request; then exit 1; fi
+  [ "$(cat outside/request)" = old ]
+)
+echo 'ok - reject archive collision and linked .deploy'
+
 mkdir "$TEST_ROOT/bin"
 export PATH="$TEST_ROOT/bin:$PATH"
 cat >"$TEST_ROOT/bin/codex" <<'EOF'
@@ -322,15 +344,6 @@ run
 check_stop 'verification failed before the first cycle'
 [ ! -e "$CASE/calls" ]
 
-setup stale-request
-mkdir .deploy
-printf 'older request\n' >.deploy/request
-run
-[ "$code" -eq 1 ] && [ "$(cat .deploy/request)" = 'older request' ]
-[ ! -e "$CASE/calls" ] && [ "$(git rev-parse HEAD)" = "$original" ]
-grep -q 'existing deploy request' "$CASE/log"
-echo 'ok - preserve an existing request'
-
 setup request-during-verify
 run
 [ "$code" -eq 1 ] && [ "$(cat .deploy/request)" = external-owner ]
@@ -499,19 +512,44 @@ wait "$owner"
 [ "$(cat "$CASE/first-exit")" -eq 0 ] && [ "$(wc -l <"$CASE/calls")" -eq 1 ]
 echo 'ok - workspace lock covers agent execution and deploy-result wait'
 
-# Retrying the process must never advance from a prior invocation's request.
-for mode in pending-at-restart acknowledged-at-restart; do
+# Start a fresh cycle regardless of the old payload or response.
+for mode in pending acknowledged failed malformed dangling; do
   setup "$mode"
   mkdir .deploy
+  old_result=.deploy/result-$original
   printf '%s\n' "$original" >.deploy/request
-  if [ "$mode" = acknowledged-at-restart ]; then
-    printf '{"status":"ok","sha":"%s"}\n' "$original" >".deploy/result-$original"
-  fi
+  case $mode in
+    acknowledged|failed)
+      status=ok
+      if [ "$mode" = failed ]; then status=fail; fi
+      printf '{"status":"%s","sha":"%s"}\n' "$status" "$original" >"$old_result"
+      cp "$old_result" "$CASE/saved" ;;
+    malformed) echo invalid >.deploy/request ;;
+    dangling) ln -sfT missing .deploy/request ;;
+  esac
+  (
+    # Never acknowledge the previous request.
+    until sha=$(cat .deploy/request 2>/dev/null) &&
+      [ "$sha" != "$original" ] && [ "$sha" != invalid ]; do sleep 0.05; done
+    printf '{"status":"ok","sha":"%s"}\n' "$sha" >.deploy/.test-result
+    mv -- .deploy/.test-result ".deploy/result-$sha"
+  ) &
+  host=$!
   run
-  [ "$code" -eq 1 ] && [ "$(cat .deploy/request)" = "$original" ]
-  [ ! -e "$CASE/verifies" ] && [ ! -e "$CASE/calls" ]
-  grep -q 'existing deploy request' "$CASE/log"
-  echo "ok - $mode"
+  kill "$host" 2>/dev/null || true
+  wait "$host" 2>/dev/null || true
+  [ "$code" -eq 0 ] || { cat "$CASE/log"; exit 1; }
+  [ "$(git rev-list --count "$original..main")" -eq 2 ]
+  [ "$(cat .deploy/request)" = "$(git rev-parse main)" ]
+  set -- .deploy/request-stale-*
+  [ "$#" -eq 1 ] && [ "$(grep -Fc "archived startup request as $1" "$CASE/log")" -eq 1 ] || exit 1
+  case $mode in
+    dangling) [ "$(readlink "$1")" = missing ] ;;
+    malformed) [ "$(cat "$1")" = invalid ] ;;
+    *) [ "$(cat "$1")" = "$original" ] ;;
+  esac
+  if [ -f "$CASE/saved" ]; then cmp "$CASE/saved" "$old_result"; fi
+  echo "ok - archive $mode request and complete a new cycle"
 done
 
 setup stale-result

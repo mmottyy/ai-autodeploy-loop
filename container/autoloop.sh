@@ -209,6 +209,7 @@ main() {
   mkdir -p .deploy
   if [ "$GUARD_CODEX" = yes ]; then
     codex_lock_workspace || stop "Codex workspace is locked or the lock is unsafe"
+    codex_archive_stale_request || stop "could not archive the startup request"
     codex_request_absent || stop "an existing deploy request needs human review"
     if ! codex_positive_seconds "$POLL" || ! codex_positive_seconds "$RESULT_TIMEOUT"; then
       stop "POLL and RESULT_TIMEOUT must be positive integer seconds" 2
