@@ -34,6 +34,8 @@ SHA=""
 PREV=""
 DONE=0
 NAME=""
+IMPORT_BRANCH=
+SHARED=
 MODE=request # request | dry-run | reviewed | sync
 
 log() {
@@ -133,6 +135,9 @@ load_config() {
   case $BARE in
     *[:,]*) config_error "BARE must not contain \":\" or \",\"" ;;
   esac
+  if [ -n "$IMPORT_BRANCH" ]; then
+    URL_CHECK_PATHS="BACKLOG.md $URL_CHECK_PATHS"
+  fi
   if [ -z "$URL_CHECK_PATHS" ]; then
     log "note: URL_CHECK_PATHS is empty, so new external URLs are not checked" >&2
   fi
@@ -342,17 +347,25 @@ sync_workspace() (
   if [ "$level" != none ]; then
     set -- --security-opt "$level"
   fi
+  if [ -n "$SHARED" ]; then
+    verify_lock
+    set -- exec -i "$SHARED" /bin/sh
+  else
+    set -- run --rm -i --pull=never --network=none \
+      --read-only --tmpfs /tmp --cap-drop=ALL --security-opt=no-new-privileges "$@" \
+      --user "$(id -u):$(id -g)" -w /workspace --env HOME=/tmp \
+      --mount "type=bind,src=$REPO,dst=/workspace,bind-recursive=disabled" \
+      --entrypoint /bin/sh "$image"
+  fi
   # shellcheck disable=SC2016 # positional arguments belong to the isolated shell
-  docker --host unix:///var/run/docker.sock run --rm -i --pull=never --network=none \
-    --read-only --tmpfs /tmp --cap-drop=ALL --security-opt=no-new-privileges "$@" \
-    --user "$(id -u):$(id -g)" -w /workspace --env HOME=/tmp \
-    --mount "type=bind,src=$REPO,dst=/workspace,bind-recursive=disabled" \
-    --entrypoint /bin/sh "$image" -ec '
+  docker --host unix:///var/run/docker.sock "$@" -ec '
       stop() { echo "backlog sync stopped: $1" >&2; exit 1; }
       test ! -L .deploy && test -d .deploy || stop "invalid deployment directory"
       test ! -L .deploy/.codex-loop.lock || stop "invalid workspace lock"
-      exec 8>>.deploy/.codex-loop.lock
-      flock -n 8 || stop "workspace locked"
+      if [ -z "$4" ]; then
+        exec 8>>.deploy/.codex-loop.lock
+        flock -n 8 || stop "workspace locked"
+      fi
       test "$(id -u)" != 0 || stop "root refused"
       test "$(git branch --show-current)" = "$1" || stop "wrong workspace branch"
       remotes=$(git remote) || stop "cannot inspect workspace"
@@ -371,7 +384,7 @@ sync_workspace() (
       git unpack-objects -q || stop "cannot unpack backlog"
       git -c core.hooksPath=/dev/null merge --ff-only "$3" || stop "cannot fast-forward workspace"
       test "$(git rev-parse HEAD)" = "$3" || stop "workspace HEAD mismatch"
-    ' sync "$BRANCH" "$PREV" "$SHA" <"$pack" 9>&-
+    ' sync "$BRANCH" "$PREV" "$SHA" "$SHARED" <"$pack" 9>&-
 )
 
 main() {
@@ -381,8 +394,15 @@ main() {
   esac
   shift
   case ${1:-} in
-    --sync-backlog)
-      [ "$#" -eq 4 ] || usage
+    --sync-backlog|--import-backlog)
+      if [ "$1" = --import-backlog ]; then
+        [ "$#" -eq 5 ] && [ -n "$5" ] || usage
+        IMPORT_BRANCH=$5
+        # Only the checked preview goes to the terminal.
+        exec 6>&1 1>&2
+      else
+        [ "$#" -eq 4 ] || usage
+      fi
       MODE=sync
       workspace=$2
       image=$3
@@ -484,6 +504,14 @@ main() {
 
   fi
 
+  if [ -n "$IMPORT_BRANCH" ]; then
+    import_backlog
+  else
+    process_revision
+  fi
+}
+
+check_space() {
   # 0. Free disk space (before building; a human cleans up if it is low)
   free_kb=$(df -Pk "$DISK_PATH" 2>/dev/null | awk 'NR==2 {print $4}')
   case $free_kb in
@@ -492,40 +520,9 @@ main() {
   if [ "$free_kb" -lt "$MIN_FREE_KB" ]; then
     finish needs-human "only $((free_kb / 1024))MB of free disk space ($((MIN_FREE_KB / 1024))MB required). Clean up, e.g. check docker system df"
   fi
+}
 
-  # 2. Did someone push to the remote first? (the remote branch must be an ancestor of what we push)
-  if ! bgit fetch --quiet --no-tags "$REMOTE" "+refs/heads/$BRANCH:$UP_REF"; then
-    finish fail "could not fetch the branch from the remote"
-  fi
-  if [ "$MODE" = sync ]; then
-    SHA=$(bgit rev-parse --verify "$UP_REF^{commit}")
-    is_sha "$SHA" || finish fail "invalid upstream commit"
-    upstream=$SHA
-    retry=no
-    if [ -e "$marker" ] || [ -L "$marker" ]; then
-      [ -f "$marker" ] && [ ! -L "$marker" ] || finish fail "invalid sync marker"
-      SHA=$(cat "$marker")
-      if ! is_sha "$SHA" || ! bgit merge-base --is-ancestor "$SHA" "$upstream"; then
-        finish fail "invalid sync marker"
-      fi
-      retry=yes
-    fi
-  elif ! bgit merge-base --is-ancestor "$UP_REF" "$SHA"; then
-    finish needs-human "the remote branch has commits we do not have. Merge them in, then deploy by hand"
-  fi
-
-  # 3. What changed since the last deploy. Everything pushed is checked, not only the end result:
-  #    every commit in PREV..SHA, so a file added and removed again on the way is seen too.
-  PREV=$(git -C "$PROD" rev-parse HEAD 9>&-)
-  # A normal deployment may have passed an interrupted sync. Equality still
-  # needs a retry: the failed command itself may have moved production HEAD.
-  if [ "$MODE" = sync ] && [ "$retry" = yes ] && [ "$PREV" != "$SHA" ] &&
-    bgit merge-base --is-ancestor "$SHA" "$PREV" &&
-    bgit merge-base --is-ancestor "$PREV" "$upstream"; then
-    rm -- "$marker"
-    SHA=$upstream
-    retry=no
-  fi
+check_revision() {
   if ! bgit merge-base --is-ancestor "$PREV" "$SHA"; then
     finish needs-human "the production commit is not an ancestor of the SHA"
   fi
@@ -582,8 +579,7 @@ main() {
 
   if [ "$MODE" = sync ]; then
     if [ "$PREV" = "$SHA" ] && [ "$retry" = no ]; then
-      sync_workspace
-      exit 0
+      return 0
     fi
     [ "$PREV" = "$SHA" ] || [ "$names" = BACKLOG.md ] || finish fail "expected only BACKLOG.md"
     entry=$(bgit ls-tree "$SHA" -- BACKLOG.md)
@@ -626,7 +622,47 @@ main() {
   if [ "$gl_ok" -ne 0 ]; then
     finish fail "gitleaks found a secret (or could not run). Nothing was pushed"
   fi
+}
 
+process_revision() {
+  check_space
+  # 2. Did someone push to the remote first? (the remote branch must be an ancestor of what we push)
+  if ! bgit fetch --quiet --no-tags "$REMOTE" "+refs/heads/$BRANCH:$UP_REF"; then
+    finish fail "could not fetch the branch from the remote"
+  fi
+  if [ "$MODE" = sync ]; then
+    SHA=$(bgit rev-parse --verify "$UP_REF^{commit}")
+    is_sha "$SHA" || finish fail "invalid upstream commit"
+    if [ -n "${1:-}" ] && [ "$SHA" != "$1" ]; then
+      finish fail "upstream changed during import"
+    fi
+    upstream=$SHA
+    retry=no
+    if [ -e "$marker" ] || [ -L "$marker" ]; then
+      [ -f "$marker" ] && [ ! -L "$marker" ] || finish fail "invalid sync marker"
+      SHA=$(cat "$marker")
+      if ! is_sha "$SHA" || ! bgit merge-base --is-ancestor "$SHA" "$upstream"; then
+        finish fail "invalid sync marker"
+      fi
+      retry=yes
+    fi
+  elif ! bgit merge-base --is-ancestor "$UP_REF" "$SHA"; then
+    finish needs-human "the remote branch has commits we do not have. Merge them in, then deploy by hand"
+  fi
+
+  # 3. What changed since the last deploy. Everything pushed is checked, not only the end result:
+  #    every commit in PREV..SHA, so a file added and removed again on the way is seen too.
+  PREV=$(git -C "$PROD" rev-parse HEAD 9>&-)
+  # A normal deployment may have passed an interrupted sync. Equality still
+  # needs a retry: the failed command itself may have moved production HEAD.
+  if [ "$MODE" = sync ] && [ "$retry" = yes ] && [ "$PREV" != "$SHA" ] &&
+    bgit merge-base --is-ancestor "$SHA" "$PREV" &&
+    bgit merge-base --is-ancestor "$PREV" "$upstream"; then
+    rm -- "$marker"
+    SHA=$upstream
+    retry=no
+  fi
+  check_revision
   if [ "$MODE" = dry-run ]; then
     finish dry-run "checks only; nothing was pushed or deployed"
   fi
@@ -634,6 +670,7 @@ main() {
   # 6. Push (an explicit SHA, never a force push)
   if [ "$MODE" = sync ]; then
     sync_workspace
+    if [ "$PREV" = "$SHA" ] && [ "$retry" = no ]; then return 0; fi
     # Keep this evidence across an interrupted deploy even if PROD already moved.
     staged=$(mktemp "$STATE_DIR/sync-deploying.XXXXXXXX")
     printf '%s\n' "$SHA" >"$staged"
@@ -658,7 +695,7 @@ main() {
     rm -- "$marker"
     [ "$upstream" = "$SHA" ] || finish fail "deployment recovered; rerun sync for newer upstream"
     log "backlog synced at $SHA"
-    exit 0
+    return 0
   fi
 
   # 8. Write the ok result first, then prune old build cache (a slow or failing prune keeps the result ok)
@@ -668,6 +705,106 @@ main() {
   timeout 300 $PRUNE_CMD 9>&- || log "could not prune the build cache (the deploy itself succeeded)"
   set +f
   exit 0
+}
+
+local_docker() {
+  docker --host unix:///var/run/docker.sock "$@" 9>&-
+}
+
+verify_lock() {
+  local_docker exec "$SHARED" /bin/sh -ec 'test .deploy/.codex-loop.lock -ef /proc/1/fd/8' ||
+    finish fail "workspace lock lost"
+}
+
+cleanup_import() {
+  if [ -s "$scratch/cid" ]; then
+    if local_docker rm -f "$(cat "$scratch/cid")" >/dev/null 2>&1; then
+      wait "$holder" || :
+    fi
+  fi
+  rm -rf -- "$scratch"
+}
+
+start_import() {
+  scratch=$(mktemp -d "$STATE_DIR/import.XXXXXXXX")
+  trap cleanup_import EXIT
+  set --
+  if [ "$level" != none ]; then set -- --security-opt "$level"; fi
+  # Only the launcher holds the write end. Even SIGKILL closes it, so read
+  # gets EOF and the disposable container releases the loop lock.
+  exec 5<&0 0</dev/null
+  # shellcheck disable=SC2016 # runs inside the isolated container
+  docker --host unix:///var/run/docker.sock run --rm -i --pull=never --network=none \
+    --read-only --tmpfs /tmp --cap-drop=ALL --security-opt=no-new-privileges "$@" \
+    --user "$(id -u):$(id -g)" -w /workspace --env HOME=/tmp \
+    --mount "type=bind,src=$REPO,dst=/workspace,bind-recursive=disabled" \
+    --cidfile "$scratch/cid" --entrypoint /bin/sh "$image" -ec '
+      test "$(id -u)" != 0
+      test -d .deploy && test ! -L .deploy || exit 1
+      test ! -L .deploy/.codex-loop.lock
+      exec 8>>.deploy/.codex-loop.lock
+      test "$(stat -c %h .deploy/.codex-loop.lock)" = 1
+      flock -n 8
+      echo ready
+      read -r unused || :
+    ' <&5 5<&- 9>&- >"$scratch/ready" &
+  holder=$!
+  exec 5<&-
+  while ! grep -qx ready "$scratch/ready" 2>/dev/null; do
+    kill -0 "$holder" 2>/dev/null || finish fail "workspace locked"
+    sleep 0.1
+  done
+  SHARED=$(cat "$scratch/cid")
+  verify_lock
+}
+
+remote_tip() {
+  refs=$(bgit ls-remote --exit-code --refs "$REMOTE" "refs/heads/$1")
+  [ "$refs" = "$(printf '%s\trefs/heads/%s' "$2" "$1")" ] ||
+    finish fail "upstream changed during import"
+}
+
+import_backlog() {
+  case $IMPORT_BRANCH in backlog/?*) ;; *) usage ;; esac
+  [ "$IMPORT_BRANCH" != "$BRANCH" ] || usage
+  git check-ref-format "refs/heads/$IMPORT_BRANCH" || usage
+  # Refuse split push destinations and multiple URLs. A configured mirror
+  # must never publish the candidate ref along with our single commit.
+  fetch_url=$(bgit remote get-url --all "$REMOTE")
+  push_url=$(bgit remote get-url --push --all "$REMOTE")
+  case $fetch_url in
+    ""|*'
+'*) finish fail "ambiguous import remote" ;;
+  esac
+  [ "$fetch_url" = "$push_url" ] || finish fail "ambiguous import remote"
+  start_import
+  process_revision
+  base_tip=$SHA
+  remote_tip "$BRANCH" "$base_tip"
+  candidate_ref=refs/autodeploy/import-candidate
+  bgit -c fetch.fsckObjects=true fetch --quiet --no-tags --no-recurse-submodules "$REMOTE" \
+    "+refs/heads/$IMPORT_BRANCH:$candidate_ref" || finish fail "cannot fetch backlog candidate"
+  candidate=$(bgit rev-parse --verify "$candidate_ref^{commit}")
+  check_space
+  SHA=$(python3 -I "$(dirname "$0")/backlog.py" "$BARE" "$base_tip" "$candidate" "$scratch/report")
+  is_sha "$SHA" || finish fail "invalid backlog changes"
+  if [ "$SHA" != "$base_tip" ]; then
+    PREV=$base_tip
+    retry=no
+    check_revision
+  fi
+  remote_tip "$IMPORT_BRANCH" "$candidate"
+  remote_tip "$BRANCH" "$base_tip"
+  verify_lock
+  cat "$scratch/report" >&6
+  if [ "$SHA" != "$base_tip" ]; then
+    bgit -c "remote.$REMOTE.mirror=false" -c push.followTags=false push --recurse-submodules=no --quiet "$REMOTE" "$SHA:refs/heads/$BRANCH" ||
+      finish fail "backlog push failed"
+    published=$SHA
+    process_revision "$published"
+    remote_tip "$BRANCH" "$published"
+  fi
+  verify_lock
 }
 
 main "$@"

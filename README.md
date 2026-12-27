@@ -293,6 +293,39 @@ install -m 600 host/config/project.example.json ~/.config/autoloop/projects/myap
   also partly (a parent or child directory), is refused. One broken file therefore stops every `--project` start
   until it is fixed. `--list-projects` shows which one it is.
 
+#### Import tasks from one candidate branch and exit
+
+```sh
+./run.sh --project myapp --agent codex --import-backlog backlog/next
+```
+
+**This pushes and deploys without a confirmation prompt.** The agent selects the workspace
+and image only. No agent login or development loop runs. Use the same setup as sync below.
+Do not combine with `--check`, `--cycles` or `--sync-backlog`. Select one `backlog/` branch
+(ASCII letters, digits and `_./-`) on the configured remote with one identical fetch and
+push URL. No new token, PR operation, branch merge or deletion is involved.
+
+1. Stop the loop first and avoid direct starts during import. Workspace, profile and service
+   locks span the operation. One offline container holds the loop lock across both syncs
+   and exits on EOF from the launcher. Initial sync can recover or deploy prior changes
+   even if the candidate is later rejected.
+2. Only the final diff from the unique merge base counts, so typo fixes and merges from
+   the deployment branch are fine. Only insert `- [ ] text` lines under the single Next
+   heading in the root regular file `BACKLOG.md`. Headings follow the loop's leading
+   hash marks and whitespace rule. Use UTF-8, at most 20 additions before exclusions,
+   at most 500 code points per line including the prefix, no controls, bidi overrides or duplicates.
+3. Exclude task text found anywhere in the deployment history, including completed or
+   removed tasks. Reword intentional repeats. Insert before trailing blank lines in the
+   latest Next section. If the preceding line lacks a newline, fix it separately first.
+4. For fresh tasks the host creates one single-parent commit and applies path, URL and
+   Gitleaks checks before push. It displays candidate, excluded and new counts and only
+   the checked new lines, pushes normally and syncs again. All known means counts only
+   and no empty commit. Retry the same command after interruption or an ambiguous push.
+   For divergent histories see the next section. Branch protection is never bypassed.
+
+Writers to `backlog/` can direct future agent work. Restrict write access, protect paths
+requiring approval with deployment `DENY` rules and keep terminal transcripts private.
+
 #### Sync a merged backlog before launching
 
 ```sh

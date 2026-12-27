@@ -1,0 +1,257 @@
+"""Exercise the host import with local Git, a stub Docker CLI and no real agent."""
+import fcntl
+import json
+import os
+from pathlib import Path
+import runpy
+import shutil
+import subprocess
+import tempfile
+import time
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+MOD = runpy.run_path(str(ROOT / "host/bin/backlog.py"))
+BASE = "## Next\n- [ ] original\n\n## Done\n- [x] known\n"
+DOCKER = r'''#!/usr/bin/env python3
+import os, sys
+from pathlib import Path
+args = sys.argv[3:]
+os.chdir(os.environ["WORK"])
+cmd = args[0]
+if cmd == "info":
+    print("[]")
+elif cmd == "run":
+    assert "--network=none" in args and args.count("--mount") == 1
+    Path(args[args.index("--cidfile")+1]).write_text(str(os.getpid()))
+    pos = args.index("--entrypoint")
+    os.execv("/bin/sh", ["sh", *args[pos+3:]])
+elif cmd == "exec":
+    if args[1] == "-i":
+        os.execv("/bin/sh", ["sh", *args[4:]])
+    assert os.path.samefile(".deploy/.codex-loop.lock", "/proc/"+args[1]+"/fd/8")
+else:
+    sys.exit(99)  # no daemon: let the stdin owner close the pipe
+'''
+
+
+class Lines(unittest.TestCase):
+    def test_validation(self):
+        def lines(text):
+            return MOD["lines_of"](text.encode())
+
+        delta = MOD["additions"]
+        before = lines(BASE)
+        for after in (BASE.replace("original", "edit"), BASE.replace("[ ]", "[x]"),
+                      BASE.replace("- [ ] original\n", ""), BASE + "- [ ] misplaced\n",
+                      BASE.replace("## Done", "## Next"), BASE.replace("## Next", "")):
+            with self.assertRaises(MOD["Rejected"]):
+                delta(before, lines(after))
+        for bad in ("# Heading", "", "- [x] done", "- [ ] ", "- [ ] a\x1b",
+                    "- [ ] a\u202e", "- [ ] a\u2069", "- [ ] a\u2028",
+                    "- [ ] a\n- [ ] a", "- [ ] " + "a"*495):
+            with self.assertRaises(MOD["Rejected"]):
+                delta(before, lines(BASE.replace("## Done", bad+"\n## Done")))
+        items = [f"- [ ] {i:02}" + "字"*492 for i in range(21)]
+        append = MOD["append_tasks"]
+        self.assertEqual(delta(before, append(before, items[:20])), items[:20])
+        with self.assertRaises(MOD["Rejected"]):
+            delta(before, append(before, items))
+        with self.assertRaisesRegex(MOD["Rejected"], "missing newline"):
+            append(lines("# Next\n- [ ] original"), items[:1])
+        self.assertEqual(append(lines("### Next ###\n\n# Done\n"), ["- [ ] x"]),
+                         ["### Next ###\n", "- [ ] x\n", "\n", "# Done\n"])
+
+
+@unittest.skipIf(not os.getuid() or not os.getgid(), "requires non-root UID and GID")
+class Import(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = r = Path(tmp.name)
+        self.work = r / "dev"
+        self.env = dict(os.environ, HOME=str(r), PATH=f"{r}:{os.environ['PATH']}",
+                        GIT_CONFIG_NOSYSTEM="1", WORK=str(self.work))
+        for key in list(self.env):
+            if key.startswith("GIT_") and key != "GIT_CONFIG_NOSYSTEM":
+                del self.env[key]
+        self.git(".", "config", "--global", "user.name", "Test")
+        self.git(".", "config", "--global", "user.email", "test@example.invalid")
+        self.git(".", "init", "-q", "--bare", "-b", "main", "origin.git")
+        self.git(".", "clone", "-q", "origin.git", "pr")
+        self.commit(BASE)
+        self.git("pr", "push", "-q", "origin", "main")
+        for name in ("dev", "prod"):
+            self.git(".", "clone", "-q", "origin.git", name)
+        self.git(".", "clone", "-q", "--bare", "origin.git", "bare")
+        self.git("dev", "remote", "remove", "origin")
+        for d in ("dev/.deploy", "dev/.autoloop", "profile", ".config/autodeploy",
+                  ".config/autoloop", ".config/autoloop/projects"):
+            (r / d).mkdir(mode=0o700, parents=True)
+        for name in ("config", "codex-cycle.sh", "autoloop.sh"):
+            (r / "dev/.autoloop" / name).touch()
+        (r / "dev/.git/info/exclude").write_text(".deploy/\n.autoloop/\n")
+        project = r / ".config/autoloop/projects/demo.json"
+        project.write_text(json.dumps({"codex": {"workspace": str(self.work),
+                           "state": str(r / "profile"), "image": "sha256:" + "b"*64}}))
+        project.chmod(0o600)
+        self.conf = r / ".config/autodeploy/demo.conf"
+        self.conf.write_text(f"""REPO={r}/dev
+BARE={r}/bare
+PROD={r}/prod
+ALLOW=BACKLOG.md
+URL_CHECK_PATHS=BACKLOG.md
+GITLEAKS_IMAGE=stub
+GITLEAKS_CMD={r}/scan
+MIN_FREE_KB=1
+DEPLOY_CMD={r}/release
+""")
+        self.conf.chmod(0o600)
+        self.script("docker", DOCKER)
+        self.script("scan", '#!/bin/sh\ntest ! -e "$HOME/reject"\n')
+        self.script("release", '''#!/bin/sh
+set -eu
+git fetch -q origin main
+git checkout -q --detach "$1"
+test ! -e "$HOME/crash"
+echo "$1" >>"$HOME/calls"
+''')
+        self.command = [str(ROOT / "run.sh"), "--project", "demo", "--agent", "codex",
+                        "--timeout", "20", "--import-backlog", "backlog/demo"]
+
+    def script(self, name, body):
+        path = self.root / name
+        path.write_text(body)
+        path.chmod(0o700)
+
+    def git(self, repo, *args):
+        return subprocess.check_output(["git", *args], cwd=self.root/repo, env=self.env,
+                                       stderr=subprocess.PIPE, text=True).strip()
+
+    def commit(self, data):
+        (self.root / "pr/BACKLOG.md").write_text(data)
+        self.git("pr", "add", ".")
+        self.git("pr", "commit", "-qm", "Backlog-Import: fresh")
+
+    def publish(self, item="fresh"):
+        self.commit(BASE.replace("## Done", "- [ ] " + item + "\n## Done"))
+        self.git("pr", "push", "-q", "origin", "HEAD:backlog/demo")
+
+    def launch(self, ok=True):
+        done = subprocess.run(self.command, env=self.env, text=True, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, timeout=30)
+        self.assertEqual(done.returncode == 0, ok, done.stdout)
+        self.assertNotIn("starting codex", done.stdout)
+        return done.stdout
+
+    def tip(self):
+        return self.git("origin.git", "rev-parse", "main")
+
+    def test_retry(self):
+        original = self.tip()
+        self.publish("typo")
+        self.publish("known\n- [ ] fresh")
+        (self.root/"reject").touch()
+        self.assertNotIn("fresh", self.launch(False))
+        (self.root/"reject").unlink()
+        self.assertEqual(self.tip(), original)
+        self.script("origin.git/hooks/pre-receive", "#!/bin/sh\nexit 1\n")
+        self.launch(False)
+        self.assertEqual(self.tip(), original)
+        (self.root/"origin.git/hooks/pre-receive").unlink()
+        (self.root/"crash").touch()
+        self.assertIn("candidate=2 excluded=1 new=1\n- [ ] fresh", self.launch(False))
+        pushed = self.tip()
+        self.assertEqual(self.git("origin.git", "show", "-s", "--format=%P", pushed), original)
+        (self.root/"crash").unlink()
+        self.assertIn("excluded=2 new=0", self.launch())
+        self.assertEqual(self.tip(), pushed)
+        self.assertEqual((self.root/"calls").read_text().splitlines(), [pushed])
+        self.assertEqual((self.work/"BACKLOG.md").read_text(),
+                         BASE.replace("original", "original\n- [ ] fresh"))
+
+    def test_history_and_merge(self):
+        self.git("pr", "checkout", "-qb", "candidate")
+        self.publish("deleted\n- [ ] fresh")
+        self.git("pr", "checkout", "-q", "main")
+        self.commit(BASE + "- [x] deleted\n")
+        self.commit(BASE + "- [x] concurrent\n")
+        self.git("pr", "push", "-q", "origin", "main")
+        self.git("pr", "checkout", "-q", "candidate")
+        self.git("pr", "merge", "-q", "--no-edit", "main")
+        self.git("pr", "push", "-q", "origin", "HEAD:backlog/demo")
+        self.assertIn("excluded=1 new=1", self.launch())
+        self.assertIn("concurrent", (self.work/"BACKLOG.md").read_text())
+
+    def test_push_result_unknown(self):
+        self.publish()
+        git = shutil.which("git")
+        self.script("git", f"""#!/bin/sh
+"{git}" "$@" || exit 1
+case " $* " in *" push "*) exit 1 ;; esac
+""")
+        self.assertIn("backlog push failed", self.launch(False))
+        pushed = self.tip()
+        self.assertNotEqual(self.git("prod", "rev-parse", "HEAD"), pushed)
+        (self.root/"git").unlink()
+        self.assertIn("excluded=1 new=0", self.launch())
+        self.assertEqual(self.tip(), pushed)
+        self.assertEqual(self.git("dev", "rev-parse", "HEAD"), pushed)
+
+    def test_changed_remote(self):
+        self.publish()
+        self.git("bare", "remote", "set-url", "--push", "origin", str(self.root/"other"))
+        self.assertIn("ambiguous import remote", self.launch(False))
+
+    def test_invalid(self):
+        original = self.tip()
+        for ref in ("other", "backlog/../main", "backlog/a:b", "refs/heads/backlog/x"):
+            self.command[-1] = ref
+            self.launch(False)
+        self.command[-1] = "backlog/demo"
+        self.publish("https://example.invalid/test")
+        self.launch(False)
+        (self.root/"pr/other").touch()
+        self.publish()
+        self.launch(False)
+        self.assertEqual(self.tip(), original)
+
+    def test_locks_and_kill(self):
+        original = self.tip()
+        self.publish()
+        lock = self.work/".deploy/.codex-loop.lock"
+        with lock.open("a") as file:
+            fcntl.flock(file, fcntl.LOCK_EX)
+            self.launch(False)
+        self.script("scan", '#!/bin/sh\ntouch "$HOME/waiting"\nwhile test ! -e "$HOME/go"; do sleep .05; done\n')
+        with subprocess.Popen(self.command, env=self.env, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL) as proc:
+            try:
+                for _ in range(150):
+                    if (self.root/"waiting").exists():
+                        break
+                    time.sleep(.05)
+                self.assertTrue((self.root/"waiting").exists())
+                self.launch(False)
+                with lock.open("a") as file, self.assertRaises(BlockingIOError):
+                    fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                proc.kill()
+                proc.wait()
+                (self.root/"go").touch()
+        for _ in range(100):
+            with lock.open("a") as file, (self.root/".local/state/autodeploy/demo/lock").open("a") as deploy:
+                try:
+                    fcntl.flock(deploy, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    time.sleep(.05)
+        else:
+            self.fail("workspace lock survived launcher")
+        self.assertEqual(self.tip(), original)
+        self.assertIn("new=1", self.launch())
+
+
+if __name__ == "__main__":
+    unittest.main()

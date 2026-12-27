@@ -20,6 +20,7 @@ run() { # run <name> <command...>
 }
 
 run launcher python3 -I tests/test-launch.py
+run backlog-import python3 -I tests/test-import.py
 run autodeploy sh tests/test-autodeploy.sh
 run autoloop sh tests/test-autoloop.sh
 run codex-stub sh tests/test-codex.sh
