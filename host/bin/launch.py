@@ -83,10 +83,19 @@ def arguments():
     parser.add_argument("--check", action="store_true", help="check only; start no container")
     parser.add_argument("--list-projects", action="store_true", help="list projects and exit")
     parser.add_argument("--timeout", type=int, default=3600, help="overall seconds")
-    parser.add_argument("--cycles", type=int, default=1)
+    parser.add_argument("--cycles", type=int)
+    parser.add_argument("--import-backlog", metavar="backlog/NAME",
+                        help="import pending tasks, sync and exit without starting an agent")
     parser.add_argument("--sync-backlog", action="store_true",
                         help="fast-forward merged BACKLOG.md changes and deploy before launch")
     args = parser.parse_args()
+    if args.import_backlog is not None:
+        if args.sync_backlog or args.cycles is not None or not re.fullmatch(
+                r"backlog/[A-Za-z0-9_./-]+", args.import_backlog):
+            parser.error("expected --import-backlog backlog/NAME without --cycles or --sync-backlog")
+        args.sync_backlog = True
+    if args.cycles is None:
+        args.cycles = 1
     if args.sync_backlog and (not args.project or args.check or args.list_projects):
         parser.error("--sync-backlog requires a project launch")
     if args.list_projects:
@@ -554,6 +563,23 @@ def check(args):
 
 # Only render our own literals. The private log may contain arbitrary tool output.
 SYNC_REASONS = (
+    "ambiguous import remote",
+    "invalid backlog changes",
+    "changes outside Next are not allowed",
+    "only unchecked task additions are allowed",
+    "unsupported characters in backlog task",
+    "invalid task text or spacing",
+    "duplicate task in candidate",
+    "existing backlog lines changed or removed",
+    "could not lock workspace; check the private log",
+    "missing newline before backlog insertion",
+    "expected one Next section",
+    "cannot verify backlog history",
+    "backlog import limit exceeded",
+    "workspace lock lost",
+    "upstream changed during import",
+    "cannot fetch backlog candidate",
+    "backlog push failed",
     "invalid deployment directory",
     "invalid workspace lock",
     "workspace locked",
@@ -670,7 +696,9 @@ def launch(args):
         security = json.loads(docker("info", "--format", "{{json .SecurityOptions}}", capture=True))
         flags = selinux_flags(security, locks)
         if args.sync_backlog:
-            print("autoloop: syncing backlog before launch", flush=True)
+            importing = args.import_backlog is not None
+            print("autoloop: importing backlog" if importing else
+                  "autoloop: syncing backlog before launch", flush=True)
             helper = Path(__file__).with_name("autodeploy.sh")
             level = flags[-1] if flags else "none"
             # The trusted deploy helper owns its service lock and host configuration.
@@ -678,9 +706,13 @@ def launch(args):
             env = {k: v for k, v in os.environ.items()
                    if not k.startswith(("GIT_", "DOCKER_", "AUTOLOOP_")) and k != "APP_WORKSPACE"}
             with private_log(work, state) as log:
-                with subprocess.Popen(["sh", helper, service, "--sync-backlog",
-                                       work, image, level], env=env, stdin=subprocess.DEVNULL,
-                                      stdout=log, stderr=subprocess.STDOUT,
+                action = "--import-backlog" if importing else "--sync-backlog"
+                command = ["sh", helper, service, action, work, image, level]
+                if importing:
+                    command.append(args.import_backlog)
+                with subprocess.Popen(command, env=env,
+                                      stdin=subprocess.PIPE if importing else subprocess.DEVNULL,
+                                      stdout=None if importing else log, stderr=log,
                                       start_new_session=True) as proc:
                     try:
                         code = proc.wait(timeout=max(0, deadline - time.monotonic()))
@@ -690,6 +722,8 @@ def launch(args):
                 if code:
                     raise Failure(sync_failure(log, service))
             print("autoloop: backlog synced", flush=True)
+            if importing:
+                return
         run_id = uuid.uuid4().hex
         flags += ["--label", f"autoloop.run={run_id}", "--label", f"autoloop.agent={args.agent}"]
         if target.project is not None:
