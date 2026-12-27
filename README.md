@@ -122,6 +122,8 @@ only after its own verification passes.
 | `host/bin/autodeploy.sh` | host side: checks, push, deploy, result. Install as `~/bin/autodeploy.sh` |
 | `host/systemd/autodeploy@.path` `.service` `.timer` | template units (instance name = project name). The timer is a safety net for requests the path unit missed |
 | `host/config/example.conf` | example of `~/.config/autodeploy/<name>.conf`, every setting commented |
+| `run.sh`, `host/bin/launch.py` | host launcher: runs the loop in a fresh isolated container |
+| `host/config/project.example.json` | example of `~/.config/autoloop/projects/<name>.json` for `run.sh --project` |
 | `container/autoloop.sh` | the loop in the dev container |
 | `container/config.example` `verify.sh.example` | examples of `.autoloop/config` and `.autoloop/verify.sh` |
 | `examples/claude-code/autocycle.md` | a self-contained `/autocycle` skill for Claude Code |
@@ -238,6 +240,71 @@ attempt, including a timed-out create. Check branch, status and pending requests
 inside the isolated development environment. Preserve unfinished work, review
 watched files in both mounts and restore a clean approved branch before retrying.
 Stopping the loop cannot recall an issued deployment request.
+
+### Several projects: `--project`
+
+Register each project once on the host instead of exporting variables. The file is JSON
+(`~/.config/autoloop/projects/<name>.json`, see `host/config/project.example.json`):
+
+```sh
+install -d -m 700 ~/.config/autoloop ~/.config/autoloop/projects
+install -m 600 host/config/project.example.json ~/.config/autoloop/projects/myapp.json
+# Edit it: absolute paths, and the full image ID printed by
+#   docker image inspect -f '{{.Id}}' myapp-codex:reviewed
+# Remove the agent you do not use.
+
+./run.sh --list-projects
+./run.sh --project myapp --agent codex --check
+./run.sh --project myapp --agent codex --cycles 3
+```
+
+- **Precedence.** With `--project`, workspace, state and image come only from that file. Environment
+  variables are ignored and never fill a gap. Without `--project`, the variables above work as before
+  and the project files are not read. `--cycles` (1) and `--timeout` (3600) keep their defaults.
+- **Names** follow the deploy service: `a-z`, `0-9` and `-`, not starting with `-`.
+- **The file is data.** `$HOME`, `~` and `$(...)` are not expanded. Unknown or duplicate keys are refused,
+  so there is no place for API keys or other credentials.
+- **Permissions.** `autoloop` and `projects` must be 0700 and the files 0600, owned by you, without
+  symbolic or hard links. `XDG_CONFIG_HOME` is not used.
+- **No mix-ups.** All registered projects are read at every start. A workspace or state that another project uses,
+  also partly (a parent or child directory), is refused. One broken file therefore stops every `--project` start
+  until it is fixed. `--list-projects` shows which one it is.
+
+#### Which deploy service receives the request
+
+There is no deploy setting in the JSON file, so nothing has to be kept in sync. The loop writes its request into the
+workspace, and the service whose `REPO` is that workspace deploys it. The launcher reads `REPO` from
+`~/.config/autodeploy/*.conf` as text (it never runs those files) and stops if the workspace belongs to a service
+other than `<project>` or `<project>-<agent>`, or to several services. It understands plain values such as
+`REPO=/srv/dev/myapp` or `REPO=$HOME/myapp-dev`. Anything else is reported as `NOT CHECKED`. The watched path of the
+systemd unit is not checked: keep it equal to `REPO`.
+
+Two layouts work for a project that uses both agents:
+
+- **One workspace, agents take turns (simplest).** Give both agents the same `workspace` and separate `state`. One deploy
+  service (`myapp`) is enough. Before switching, replace `.autoloop/config` with the other agent's file and commit it. The
+  launcher refuses the agent that the config does not name.
+- **One workspace per agent.** Each needs its own deploy service (`myapp-codex`, `myapp-claude`) with its own `REPO` and
+  `BARE`. A service refuses to deploy when the other agent has already moved the remote branch, so bring the
+  other workspace up to date before using it.
+
+#### What `--check` covers
+
+It starts no container, runs no project code and writes nothing to the workspace or the state directory. It checks the
+project file, both directories, a running loop, the deploy service, Docker, the image and the SELinux labels. Isolation inside the
+container, `.autoloop/config` and the login are shown as `NOT CHECKED`: only a real start verifies them. The exit
+status is 0 for `READY FOR LAUNCH` and 1 for `NOT READY`.
+
+#### Moving from the environment variables
+
+1. Copy the current values into `myapp.json`: `APP_WORKSPACE` → `workspace`, `AUTOLOOP_<AGENT>_STATE` → `state`,
+   `AUTOLOOP_<AGENT>_IMAGE` → `image`. Directories, logins and labels stay as they are.
+2. Run `--check`, then start with `--cycles 1`.
+3. Remove the old `export` lines. They are ignored with `--project`, but still used without it.
+
+To add another project, prepare its own workspace, state, image and deploy service as for the first one, then add one
+file. On SELinux hosts, mount the new workspace and state together with `:Z` in one setup container. Do not mount directories of
+different projects in the same container: they would get the same category. After an image rebuild, update `image`.
 
 ## Settings
 

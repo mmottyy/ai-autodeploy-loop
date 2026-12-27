@@ -1,0 +1,12 @@
+{
+  "codex": {
+    "workspace": "/home/example/myapp-codex",
+    "state": "/home/example/myapp-codex-home",
+    "image": "sha256:REPLACE_WITH_THE_64_HEX_DIGITS_OF_YOUR_REVIEWED_IMAGE"
+  },
+  "claude": {
+    "workspace": "/home/example/myapp-claude",
+    "state": "/home/example/myapp-claude-home",
+    "image": "sha256:REPLACE_WITH_THE_64_HEX_DIGITS_OF_YOUR_REVIEWED_IMAGE"
+  }
+}

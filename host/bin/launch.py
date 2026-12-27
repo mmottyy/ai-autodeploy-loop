@@ -1,11 +1,14 @@
 """One disposable local Docker container per guarded autoloop run."""
 import argparse
+from collections import namedtuple
+import errno
 import fcntl
 import json
 import os
 from pathlib import Path
 import re
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -47,6 +50,17 @@ printf '%s' "$status" | jq -es 'length == 1 and .[0].loggedIn == true and .[0].a
 }
 
 
+DOCKER = ("docker", "--host", "unix:///var/run/docker.sock")
+IMAGE = r"sha256:[a-f0-9]{64}"
+SAFE_PATH = r"/[a-zA-Z0-9_./-]+"
+SETTINGS = ("workspace", "state", "image")
+CONFIG_LIMIT = 65536
+PROJECTS = "~/.config/autoloop/projects"
+
+# project is None when the settings come from the environment.
+Target = namedtuple("Target", "project work state image")
+
+
 class Failure(Exception):
     def __init__(self, message, code=1):
         super().__init__(message)
@@ -57,28 +71,53 @@ def cancel(sig, _frame):
     raise Failure("interrupted", 128 + sig)
 
 
+def valid_name(name):
+    # The same rule as autodeploy.sh <name>. Dots and slashes never reach a path.
+    return bool(re.fullmatch(r"[a-z0-9][a-z0-9-]*", name)) and len(name) <= 64
+
+
 def arguments():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--agent", choices=LOGIN, required=True)
+    parser.add_argument("--agent", choices=LOGIN)
+    parser.add_argument("--project", metavar="NAME", help=f"use {PROJECTS}/NAME.json")
+    parser.add_argument("--check", action="store_true", help="check only; start no container")
+    parser.add_argument("--list-projects", action="store_true", help="list projects and exit")
     parser.add_argument("--timeout", type=int, default=3600, help="overall seconds")
     parser.add_argument("--cycles", type=int, default=1)
     args = parser.parse_args()
+    if args.list_projects:
+        if args.agent or args.project is not None or args.check:
+            parser.error("--list-projects takes no agent, project or check")
+    elif not args.agent:
+        parser.error("the following arguments are required: --agent")
+    if args.project is not None and not valid_name(args.project):
+        parser.error("project names use a-z, 0-9 and hyphen, and start with a letter or digit")
     if not 1 <= args.timeout <= 86400 or not 1 <= args.cycles <= 1000:
         parser.error("expected timeout 1..86400 and cycles 1..1000")
     return args
 
 
-def directory(key):
-    path = Path(os.environ.get(key, ""))
+def directory(value, key):
+    path = Path(value)
     if not path.is_absolute() or path.is_symlink() or not path.is_dir():
         raise Failure(f"set {key} to an absolute dedicated directory")
     path = path.resolve(strict=True)
     info = path.stat()
     if (info.st_uid != os.getuid() or info.st_mode & 0o022 or
             path in (Path.home().resolve(), Path("/")) or
-            not re.fullmatch(r"/[a-zA-Z0-9_./-]+", str(path))):
+            not re.fullmatch(SAFE_PATH, str(path))):
         raise Failure(f"unsafe {key} path or permissions")
     return path
+
+
+def validate_workspace(work):
+    for name in (".git", ".autoloop"):
+        if (work / name).is_symlink() or not (work / name).is_dir():
+            raise Failure("expected standalone guarded checkout")
+    for name in ("autoloop.sh", "codex-cycle.sh", "config"):
+        path = work / ".autoloop" / name
+        if path.is_symlink() or not path.is_file():
+            raise Failure("missing or linked control file")
 
 
 def validate(work, state):
@@ -93,13 +132,252 @@ def validate(work, state):
         for name in (".ssh", ".aws", ".docker", ".git-credentials", ".config/gh"):
             if (root / name).exists() or (root / name).is_symlink():
                 raise Failure("unexpected host credential path in mount")
-    for name in (".git", ".autoloop"):
-        if (work / name).is_symlink() or not (work / name).is_dir():
-            raise Failure("expected standalone guarded checkout")
-    for name in ("autoloop.sh", "codex-cycle.sh", "config"):
-        path = work / ".autoloop" / name
-        if path.is_symlink() or not path.is_file():
-            raise Failure("missing or linked control file")
+    validate_workspace(work)
+
+
+def open_directory(names):
+    """Open a directory below the real home one component at a time, following no links.
+
+    names holds (component, forbidden mode bits). Later reads go through the returned
+    descriptor, so swapping a path after these checks changes nothing.
+    """
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(Path.home().resolve(strict=True), flags)
+    try:
+        for name, forbidden in ((None, 0o022), *names):
+            if name:
+                parent, fd = fd, os.open(name, flags, dir_fd=fd)
+                os.close(parent)
+            info = os.fstat(fd)
+            if info.st_uid != os.getuid() or info.st_mode & forbidden:
+                raise Failure(f"unsafe owner or permissions on {name or 'the home directory'}")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def read_private(folder, name, forbidden):
+    """Read a small regular file we own. Checks and read use one descriptor."""
+    # O_NONBLOCK: a FIFO must not hang the launcher before fstat rejects it.
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+    info = os.fstat(fd)
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid()
+            or info.st_mode & forbidden):
+        os.close(fd)
+        raise Failure("not a private regular file we own")
+    with os.fdopen(fd, "rb") as file:
+        data = file.read(CONFIG_LIMIT + 1)
+    if len(data) > CONFIG_LIMIT:
+        raise Failure("file is too large")
+    return data.decode("utf-8")
+
+
+def unique(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise Failure("duplicate key")
+    return result
+
+
+def no_constant(_name):
+    raise Failure("invalid JSON")
+
+
+def parse_project(text):
+    """JSON is data only: nothing is expanded, and only known keys are accepted."""
+    try:
+        data = json.loads(text, object_pairs_hook=unique, parse_constant=no_constant)
+    except (ValueError, RecursionError):
+        raise Failure("invalid JSON") from None
+    if not isinstance(data, dict) or not data:
+        raise Failure("expected an object with codex and/or claude")
+    if not set(data) <= set(LOGIN):
+        raise Failure("unknown setting (only codex and claude are allowed)")
+    for agent, settings in data.items():
+        # Do not echo keys or values: someone may have put a secret here by mistake.
+        if not isinstance(settings, dict) or set(settings) != set(SETTINGS):
+            raise Failure(f"{agent} needs exactly workspace, state and image")
+        for key, value in settings.items():
+            if not isinstance(value, str):
+                raise Failure(f"{agent}.{key} must be a string")
+            if key == "image":
+                if not re.fullmatch(IMAGE, value):
+                    raise Failure(f"{agent}.image must be a full sha256 image ID")
+            elif (not re.fullmatch(SAFE_PATH, value) or value.startswith("//")
+                  or os.path.normpath(value) != value):
+                raise Failure(f"{agent}.{key} must be a plain absolute path")
+    return data
+
+
+def open_projects():
+    try:
+        return open_directory(((".config", 0o022), ("autoloop", 0o077), ("projects", 0o077)))
+    except OSError as error:
+        if error.errno == errno.ENOENT:
+            raise Failure(f"create {PROJECTS} (0700) with one NAME.json per project") from None
+        raise Failure(f"cannot open {PROJECTS}; it must be a directory without links") from None
+
+
+def read_project(folder, name):
+    try:
+        return parse_project(read_private(folder, name + ".json", 0o077))
+    except FileNotFoundError:
+        raise Failure(f"project {name} is not configured") from None
+    except Failure as error:
+        raise Failure(f"project {name}: {error}") from None
+    except (OSError, UnicodeError):
+        raise Failure(f"project {name}: cannot read the file (links are refused)") from None
+
+
+def project_names(folder):
+    names = sorted(name[:-5] for name in os.listdir(folder) if name.endswith(".json"))
+    if not all(valid_name(name) for name in names):
+        raise Failure(f"rename or remove files with invalid project names in {PROJECTS}")
+    return names
+
+
+def overlap(one, two):
+    one, two = Path(os.path.realpath(one)), Path(os.path.realpath(two))
+    if one.is_relative_to(two) or two.is_relative_to(one):
+        return True
+    try:
+        return os.path.samefile(one, two)
+    except OSError:
+        return False
+
+
+def check_separation(project, agent, projects):
+    """Refuse a directory that any other registered project or agent also uses."""
+    mine = projects[project][agent]
+    for name, agents in projects.items():
+        for other, settings in agents.items():
+            if (name, other) == (project, agent):
+                continue
+            for a in ("workspace", "state"):
+                for b in ("workspace", "state"):
+                    # Agents of one project may take turns on one workspace (the lock serializes them).
+                    if (name == project and a == b == "workspace" and
+                            os.path.realpath(mine[a]) == os.path.realpath(settings[b])):
+                        continue
+                    if overlap(mine[a], settings[b]):
+                        raise Failure(f"{agent}.{a} overlaps {name}: {other}.{b}")
+
+
+def select_project(project, agent):
+    """Settings of one project. Every other project is read too, to detect mix-ups."""
+    folder = open_projects()
+    try:
+        selected = read_project(folder, project)
+        if agent not in selected:
+            raise Failure(f"project {project} has no {agent} settings")
+        projects = {name: read_project(folder, name) for name in project_names(folder)}
+        projects[project] = selected
+    finally:
+        os.close(folder)
+    check_separation(project, agent, projects)
+    home = Path.home().resolve(strict=True)
+    settings = selected[agent]
+    for private in (".config/autoloop", ".config/autodeploy", ".local/state/autodeploy"):
+        if overlap(settings["workspace"], home / private) or overlap(settings["state"], home / private):
+            raise Failure("host configuration must stay outside both mounts")
+    return settings
+
+
+def static_repo(text):
+    """REPO of an autodeploy config, or None unless it is one plain assignment.
+
+    That file is shell. It is never sourced here: only a literal path, optionally
+    starting with $HOME, is understood.
+    """
+    lines = [line.strip() for line in text.splitlines() if not line.strip().startswith("#")]
+    lines = [line for line in lines if re.search(r"\bREPO\b", line)]
+    path = r"(?:\$HOME|\$\{HOME\})?" + SAFE_PATH
+    match = len(lines) == 1 and re.fullmatch(rf"REPO=(?:({path})|\"({path})\")(?:\s+#.*)?", lines[0])
+    if not match:
+        return None
+    value = match[1] or match[2]
+    return re.sub(r"^(?:\$HOME|\$\{HOME\})", lambda _: str(Path.home()), value)
+
+
+def check_deployment(project, agent, work):
+    """Compare with the host deploy configs, so that no second copy of REPO is needed.
+
+    True: the service of this project watches the workspace. False: could not tell.
+    """
+    try:
+        folder = open_directory(((".config", 0o022), ("autodeploy", 0o022)))
+    except (OSError, Failure):
+        return False
+    try:
+        watching = []
+        for file in sorted(os.listdir(folder)):
+            if not file.endswith(".conf") or not valid_name(file[:-5]):
+                continue
+            try:
+                repo = static_repo(read_private(folder, file, 0o022))
+            except (OSError, UnicodeError, Failure):
+                continue
+            if repo and os.path.realpath(repo) == str(work):
+                watching.append(file[:-5])
+    finally:
+        os.close(folder)
+    if not watching:
+        return False
+    if len(watching) > 1:
+        raise Failure("several deploy services use this workspace: " + ", ".join(watching))
+    if watching[0] not in (project, f"{project}-{agent}"):
+        raise Failure(f"this workspace belongs to deploy service {watching[0]}, not to {project}")
+    return True
+
+
+def list_projects():
+    folder = open_projects()
+    try:
+        rows = []
+        broken = False
+        for name in project_names(folder):
+            try:
+                agents = ",".join(agent for agent in LOGIN if agent in read_project(folder, name))
+            except Failure as error:
+                print(f"autoloop: {error}", file=sys.stderr)
+                agents, broken = "INVALID", True
+            rows.append((name, agents))
+    finally:
+        os.close(folder)
+    width = max([len(name) for name, _ in rows] + [len("PROJECT")]) + 4
+    for name, agents in (("PROJECT", "AGENTS"), *rows):
+        print(f"{name:<{width}}{agents}")
+    return 1 if broken else 0
+
+
+def settings_for(args):
+    """Raw settings and the names used in messages. The two sources are never mixed."""
+    if args.project is not None:
+        settings = select_project(args.project, args.agent)
+        return settings, {key: f"{args.agent}.{key}" for key in SETTINGS}
+    prefix = "AUTOLOOP_" + args.agent.upper()
+    names = {"workspace": "APP_WORKSPACE", "state": prefix + "_STATE", "image": prefix + "_IMAGE"}
+    return {key: os.environ.get(name, "") for key, name in names.items()}, names
+
+
+def find_target(args):
+    settings, names = settings_for(args)
+    work = directory(settings["workspace"], names["workspace"])
+    state = directory(settings["state"], names["state"])
+    if not re.fullmatch(IMAGE, settings["image"]):
+        raise Failure(f"set {names['image']} to a reviewed local image ID")
+    validate(work, state)
+    return Target(args.project, work, state, settings["image"])
+
+
+def lock(path, locks, mode):
+    fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW)
+    locks.append(fd)
+    try:
+        fcntl.flock(fd, mode | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise Failure("workspace or agent profile in use") from None
 
 
 # These snippets run only inside the disposable container. Keep the group ID
@@ -172,14 +450,105 @@ def show_events(log):
             print(line.decode("ascii"), end="", flush=True)
 
 
+def check(args):
+    """Static checks only: no container, no project code, no write to either mount."""
+    print(f"Project: {args.project or '(environment)'}\nAgent: {args.agent}\n")
+    failed = []
+    values = {}
+
+    def step(title, test, *needs):
+        if any(need not in values for need in needs):
+            print(f"{title}: NOT CHECKED (an earlier check failed)")
+            return
+        try:
+            result = test()
+        except Failure as error:
+            failed.append(title)
+            print(f"{title}: FAIL ({error})")
+        except subprocess.TimeoutExpired:
+            failed.append(title)
+            print(f"{title}: FAIL (Docker did not answer in time)")
+        except (OSError, ValueError, KeyError, TypeError):
+            failed.append(title)
+            print(f"{title}: FAIL (unexpected data or file access)")
+        else:
+            values[title] = result
+            print(f"{title}: {result if isinstance(result, str) else 'PASS'}")
+
+    def query(*cmd):
+        done = subprocess.run([*DOCKER, *cmd], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, timeout=min(args.timeout, 30),
+                              start_new_session=True)
+        if done.returncode:
+            raise Failure(f"docker {cmd[0]} failed")
+        return json.loads(done.stdout)
+
+    def config():
+        settings, names = settings_for(args)
+        if not re.fullmatch(IMAGE, settings["image"]):
+            raise Failure(f"set {names['image']} to a reviewed local image ID")
+        return settings, names
+
+    def path(key):
+        settings, names = values["Config"]
+        return directory(settings[key], names[key])
+
+    def workspace():
+        work = path("workspace")
+        validate_workspace(work)
+        lock(work, locks, fcntl.LOCK_SH)
+        return work
+
+    def state():
+        home = path("state")
+        validate(values["Workspace"], home)
+        lock(home, locks, fcntl.LOCK_SH)
+        return home
+
+    def deployment():
+        if args.project is None or not check_deployment(args.project, args.agent, values["Workspace"]):
+            return "NOT CHECKED (no deploy config could be matched to this workspace)"
+        return True
+
+    def image():
+        wanted = values["Config"][0]["image"]
+        found, = query("image", "inspect", wanted)
+        if found["Id"] != wanted or found["Os"] != "linux":
+            raise Failure("not the configured Linux image")
+        if (found.get("Config") or {}).get("Volumes"):
+            raise Failure("the image declares extra volumes")
+        return True
+
+    def selinux():
+        return True if selinux_flags(values["Docker"], locks) else "NOT APPLICABLE"
+
+    # Shared locks: they only detect a running loop, and are released on return.
+    locks = []
+    try:
+        step("Config", config)
+        step("Workspace", workspace, "Config")
+        step("State", state, "Workspace")
+        step("Deployment", deployment, "Workspace")
+        step("Docker", lambda: query("info", "--format", "{{json .SecurityOptions}}"))
+        step("Image", image, "Config", "Docker")
+        step("SELinux", selinux, "Workspace", "State", "Docker")
+    finally:
+        for fd in locks:
+            os.close(fd)
+    print("Isolation: NOT CHECKED (verified in the container at launch)")
+    print("Loop config: NOT CHECKED (verified in the container at launch)")
+    print("Authentication: NOT CHECKED")
+    print("\nResult: " + ("NOT READY" if failed else "READY FOR LAUNCH"))
+    return 1 if failed else 0
+
+
 def launch(args):
-    prefix = "AUTOLOOP_" + args.agent.upper()
-    work = directory("APP_WORKSPACE")
-    state = directory(prefix + "_STATE")
-    image = os.environ.get(prefix + "_IMAGE", "")
-    if not re.fullmatch(r"sha256:[a-f0-9]{64}", image):
-        raise Failure(f"set {prefix}_IMAGE to a reviewed local image ID")
-    validate(work, state)
+    target = find_target(args)
+    work, state, image = target.work, target.state, target.image
+    if target.project is not None:
+        print(f"autoloop: project {target.project}", flush=True)
+        if not check_deployment(target.project, args.agent, work):
+            print("autoloop: note: no deploy config could be matched to this workspace", flush=True)
     deadline = time.monotonic() + args.timeout
 
     def docker(*cmd, capture=False, cleanup=False, log=None):
@@ -187,7 +556,7 @@ def launch(args):
         if limit <= 0:
             raise Failure("timeout", 124)
         # Do not forward raw output, including CLI errors and inspect metadata.
-        with subprocess.Popen(["docker", "--host", "unix:///var/run/docker.sock", *cmd],
+        with subprocess.Popen([*DOCKER, *cmd],
                               stdin=subprocess.DEVNULL, stderr=subprocess.STDOUT if log else subprocess.DEVNULL,
                               stdout=subprocess.PIPE if capture else (log or subprocess.DEVNULL),
                               start_new_session=True) as proc:
@@ -216,12 +585,7 @@ def launch(args):
     cid = None
     try:
         for path in (work, state):
-            fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW)
-            locks.append(fd)
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise Failure("workspace or agent profile in use") from None
+            lock(path, locks, fcntl.LOCK_EX)
         who = f"{os.getuid()}:{os.getgid()}"
         home = "/home/codex" if args.agent == "codex" else "/home/agent"
         mounts = {"/workspace": str(work), home: str(state)}
@@ -229,6 +593,8 @@ def launch(args):
         flags = selinux_flags(security, locks)
         run_id = uuid.uuid4().hex
         flags += ["--label", f"autoloop.run={run_id}", "--label", f"autoloop.agent={args.agent}"]
+        if target.project is not None:
+            flags += ["--label", f"autoloop.project={target.project}"]
         for target, source in mounts.items():
             flags += ["--mount", f"type=bind,src={source},dst={target},bind-recursive=disabled"]
         print(f"autoloop: creating isolated container (autoloop.run={run_id})", flush=True)
@@ -297,6 +663,10 @@ if __name__ == "__main__":
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, cancel)
     try:
+        if args.list_projects:
+            sys.exit(list_projects())
+        if args.check:
+            sys.exit(check(args))
         launch(args)
     except Failure as error:
         print(f"autoloop: {error} (exit {error.code})", file=sys.stderr)

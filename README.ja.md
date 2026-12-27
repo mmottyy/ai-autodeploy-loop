@@ -115,6 +115,8 @@ request はループが自分で検証を通してから書く。
 | `host/bin/autodeploy.sh` | ホスト側の本体（検査・push・デプロイ・結果）。`~/bin/autodeploy.sh` に置く |
 | `host/systemd/autodeploy@.path` `.service` `.timer` | テンプレートのユニット（インスタンス名がプロジェクト名）。timer は、path が拾い損ねたときの見直し |
 | `host/config/example.conf` | `~/.config/autodeploy/<名前>.conf` の例。全項目に説明付き |
+| `run.sh`、`host/bin/launch.py` | ホスト側の起動コマンド。隔離した新しいコンテナでループを動かす |
+| `host/config/project.example.json` | `run.sh --project` 用の `~/.config/autoloop/projects/<名前>.json` の例 |
 | `container/autoloop.sh` | 開発コンテナのループ |
 | `container/config.example` `verify.sh.example` | `.autoloop/config` と `.autoloop/verify.sh` の例 |
 | `examples/claude-code/autocycle.md` | Claude Code 用の、単体で動く `/autocycle` スキル |
@@ -226,6 +228,69 @@ SELinux 環境では Docker の SELinux 連携を有効にする。[準備手順
 対象を絞れる。隔離した開発環境でブランチ、未コミット変更、配布要求を確認する。
 作業内容を保全し、両領域の監視対象を確認して承認済みのクリーンなブランチに
 戻してから再開する。発行済みの配布要求はループ停止後も取り消されない。
+
+### 複数のプロジェクトを使い分ける: `--project`
+
+環境変数を毎回設定する代わりに、プロジェクトをホストに一度だけ登録する。ファイルは JSON
+（`~/.config/autoloop/projects/<名前>.json`。例は `host/config/project.example.json`）。
+
+```sh
+install -d -m 700 ~/.config/autoloop ~/.config/autoloop/projects
+install -m 600 host/config/project.example.json ~/.config/autoloop/projects/myapp.json
+# 編集する。パスは絶対パス、image は次のコマンドで出るイメージ ID の全体
+#   docker image inspect -f '{{.Id}}' myapp-codex:reviewed
+# 使わないエージェントの項目は消す
+
+./run.sh --list-projects
+./run.sh --project myapp --agent codex --check
+./run.sh --project myapp --agent codex --cycles 3
+```
+
+- **優先順位。** `--project` を付けると、workspace・state・image はこのファイルだけから読む。環境変数は無視し、
+  不足分の補完にも使わない。付けなければ、これまで通り上の環境変数で動き、プロジェクトのファイルは読まない。
+  `--cycles`（1）と `--timeout`（3600）の既定値は変わらない。
+- **名前**は配布サービスと同じ規則。`a-z`・`0-9`・`-` だけで、`-` から始めない。
+- **ファイルはただのデータ。** `$HOME`、`~`、`$(...)` は展開しない。未知のキーや重複したキーは拒否するので、
+  API キーなどの認証情報を書く場所はない。
+- **権限。** `autoloop` と `projects` は 0700、ファイルは 0600。自分が所有し、シンボリックリンクやハードリンクは使わない。
+  `XDG_CONFIG_HOME` は使わない。
+- **取り違えの防止。** 起動のたびに、登録済みの全プロジェクトを読む。ほかのプロジェクトが使う workspace や state は、
+  親子の関係にあるだけでも拒否する。そのため、壊れたファイルが1つあると、直すまで `--project` での起動はすべて止まる。
+  どのファイルかは `--list-projects` で分かる。
+
+#### 要求はどの配布サービスに届くか
+
+JSON に配布の設定は書かないので、二重に管理するものはない。ループは workspace に要求を書き、その workspace を `REPO` に
+持つサービスが配布する。起動コマンドは `~/.config/autodeploy/*.conf` の `REPO` を文字として読み（実行はしない）、
+workspace が `<プロジェクト>` か `<プロジェクト>-<エージェント>` 以外のサービスのものだった場合と、複数のサービスのもの
+だった場合は止まる。読み取れるのは `REPO=/srv/dev/myapp` や `REPO=$HOME/myapp-dev` のような単純な値だけで、それ以外は
+`NOT CHECKED` と表示する。systemd のユニットが見張るパスは確認しないので、`REPO` とそろえておく。
+
+両方のエージェントを使うプロジェクトでは、次のどちらかにする。
+
+- **workspace を1つにして交代で使う（簡単）。** 両方に同じ `workspace` と、別々の `state` を指定する。配布サービスは `myapp` の
+  1つで足りる。切り替える前に `.autoloop/config` をもう一方のエージェント用に置き換えてコミットする。設定と違う
+  エージェントでの起動は拒否する。
+- **エージェントごとに workspace を分ける。** それぞれに `REPO` と `BARE` を分けた配布サービス（`myapp-codex`、`myapp-claude`）が
+  要る。もう一方がリモートのブランチを先に進めていると配布は拒否されるので、使う前にその workspace を最新にする。
+
+#### `--check` で分かること
+
+コンテナを起動せず、プロジェクトのコードを実行せず、workspace にも state にも書き込まない。プロジェクトのファイル、両方の
+ディレクトリ、実行中のループの有無、配布サービス、Docker、イメージ、SELinux のラベルを調べる。コンテナ内の隔離、
+`.autoloop/config`、ログインは実際に起動しないと分からないので `NOT CHECKED` と表示する。終了コードは
+`READY FOR LAUNCH` が 0、`NOT READY` が 1。
+
+#### 環境変数からの移行
+
+1. 今の値を `myapp.json` に写す。`APP_WORKSPACE` → `workspace`、`AUTOLOOP_<AGENT>_STATE` → `state`、
+   `AUTOLOOP_<AGENT>_IMAGE` → `image`。ディレクトリ、ログイン、ラベルはそのままでよい。
+2. `--check` で確認し、`--cycles 1` で起動する。
+3. 古い `export` の行を消す。`--project` では無視されるが、付けずに起動すると使われる。
+
+プロジェクトを増やすときは、最初と同じように専用の workspace・state・イメージ・配布サービスを用意し、ファイルを1つ足す。
+SELinux 環境では、新しい workspace と state を1つの準備用コンテナに同時に `:Z` でマウントする。別のプロジェクトの
+ディレクトリを同じコンテナにマウントしない（同じカテゴリが付いてしまう）。イメージを作り直したら `image` も更新する。
 
 ## 設定項目
 
