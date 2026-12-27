@@ -84,7 +84,11 @@ def arguments():
     parser.add_argument("--list-projects", action="store_true", help="list projects and exit")
     parser.add_argument("--timeout", type=int, default=3600, help="overall seconds")
     parser.add_argument("--cycles", type=int, default=1)
+    parser.add_argument("--sync-backlog", action="store_true",
+                        help="fast-forward merged BACKLOG.md changes and deploy before launch")
     args = parser.parse_args()
+    if args.sync_backlog and (not args.project or args.check or args.list_projects):
+        parser.error("--sync-backlog requires a project launch")
     if args.list_projects:
         if args.agent or args.project is not None or args.check:
             parser.error("--list-projects takes no agent, project or check")
@@ -303,7 +307,7 @@ def static_repo(text):
 def check_deployment(project, agent, work):
     """Compare with the host deploy configs, so that no second copy of REPO is needed.
 
-    True: the service of this project watches the workspace. False: could not tell
+    Service name: the service of this project watches the workspace. False: could not tell
     (no config, or one that is not a plain assignment). A known mismatch is a Failure:
     nobody would handle the requests, and the loop would only notice after the work.
     """
@@ -329,7 +333,7 @@ def check_deployment(project, agent, work):
     if watching:
         if watching[0] not in expected:
             raise Failure(f"this workspace belongs to deploy service {watching[0]}, not to {project}")
-        return True
+        return watching[0]
     known = [name for name in expected if name in repos]
     if known and all(repos[name] for name in known):
         raise Failure("no deploy service would handle requests from this workspace "
@@ -548,12 +552,80 @@ def check(args):
     return 1 if failed else 0
 
 
+# Only render our own literals. The private log may contain arbitrary tool output.
+SYNC_REASONS = (
+    "invalid deployment directory",
+    "invalid workspace lock",
+    "workspace locked",
+    "root refused",
+    "wrong workspace branch",
+    "cannot inspect workspace",
+    "workspace has remotes",
+    "uncommitted workspace changes",
+    "unreleased workspace commits and upstream advanced; reconcile before retrying",
+    "workspace history diverged",
+    "cannot unpack backlog",
+    "cannot fast-forward workspace",
+    "workspace HEAD mismatch",
+    "deployment busy",
+    "workspace mismatch",
+    "dirty production checkout",
+    "unexpected request link",
+    "pending request",
+    "invalid sync marker",
+    "expected only BACKLOG.md",
+    "expected a regular backlog file",
+    "production HEAD mismatch",
+    "deployment recovered; rerun sync for newer upstream",
+    "deploy failed; check the private sync log",
+    "the production commit is not an ancestor of the SHA",
+    "new external URLs require review",
+    "could not fetch the branch from the remote",
+    "gitleaks found a secret (or could not run). Nothing was pushed",
+    "files outside the allowlist changed. Review, then deploy with --reviewed",
+    "merge commits since the last deploy. Review, then deploy with --reviewed",
+)
+
+
+def sync_failure(log, service):
+    log.seek(max(0, log.tell() - 8192))
+    lines = set(log.read(8192).splitlines())
+    for reason in SYNC_REASONS:
+        message = "backlog sync stopped: " + reason
+        if message.encode() in lines or f"autodeploy[{service}]: {message}".encode() in lines:
+            return message
+    return "backlog sync failed; inspect the private log before retrying"
+
+
+def stop_sync(proc):
+    # Match the service TimeoutStopSec. Keep launcher locks during rollback.
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, signal.SIG_IGN)
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+        try:
+            print("autoloop: waiting up to 5 minutes for sync rollback", file=sys.stderr, flush=True)
+        except OSError:
+            pass  # A disconnected terminal must not interrupt rollback.
+        proc.wait(timeout=300)
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+    except ProcessLookupError:
+        proc.wait()
+
+
 def launch(args):
     target = find_target(args)
     work, state, image = target.work, target.state, target.image
     if target.project is not None:
         print(f"autoloop: project {target.project}", flush=True)
-        if not check_deployment(target.project, args.agent, work):
+        service = check_deployment(target.project, args.agent, work)
+        if not service:
+            if args.sync_backlog:
+                raise Failure("backlog sync requires a matching deployment")
             print("autoloop: note: no deploy config could be matched to this workspace", flush=True)
     deadline = time.monotonic() + args.timeout
 
@@ -597,6 +669,27 @@ def launch(args):
         mounts = {"/workspace": str(work), home: str(state)}
         security = json.loads(docker("info", "--format", "{{json .SecurityOptions}}", capture=True))
         flags = selinux_flags(security, locks)
+        if args.sync_backlog:
+            print("autoloop: syncing backlog before launch", flush=True)
+            helper = Path(__file__).with_name("autodeploy.sh")
+            level = flags[-1] if flags else "none"
+            # The trusted deploy helper owns its service lock and host configuration.
+            # Never forward raw remote, deploy or workspace output to the terminal.
+            env = {k: v for k, v in os.environ.items()
+                   if not k.startswith(("GIT_", "DOCKER_", "AUTOLOOP_")) and k != "APP_WORKSPACE"}
+            with private_log(work, state) as log:
+                with subprocess.Popen(["sh", helper, service, "--sync-backlog",
+                                       work, image, level], env=env, stdin=subprocess.DEVNULL,
+                                      stdout=log, stderr=subprocess.STDOUT,
+                                      start_new_session=True) as proc:
+                    try:
+                        code = proc.wait(timeout=max(0, deadline - time.monotonic()))
+                    except BaseException:
+                        stop_sync(proc)
+                        raise
+                if code:
+                    raise Failure(sync_failure(log, service))
+            print("autoloop: backlog synced", flush=True)
         run_id = uuid.uuid4().hex
         flags += ["--label", f"autoloop.run={run_id}", "--label", f"autoloop.agent={args.agent}"]
         if target.project is not None:
@@ -678,7 +771,7 @@ if __name__ == "__main__":
         print(f"autoloop: {error} (exit {error.code})", file=sys.stderr)
         sys.exit(error.code)
     except subprocess.TimeoutExpired:
-        print("autoloop: Docker operation timed out", file=sys.stderr)
+        print("autoloop: operation timed out", file=sys.stderr)
         sys.exit(124)
     except (OSError, ValueError, KeyError, TypeError):
         sys.exit("autoloop: check Docker, paths and inspect data")

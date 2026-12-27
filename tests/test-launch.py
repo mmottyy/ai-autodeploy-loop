@@ -2,7 +2,7 @@
 import fcntl
 import json
 import runpy
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 import os
 from pathlib import Path
 import shutil
@@ -112,6 +112,35 @@ class Labels(unittest.TestCase):
         with patch.object(Path, "exists", return_value=False), patch("os.getxattr") as read:
             self.assertEqual(flags([], [8, 9]), [])
             read.assert_not_called()
+
+    def test_sync_grace_period(self):
+        stop = runpy.run_path(str(ROOT / "host/bin/launch.py"))["stop_sync"]
+        proc = Mock(pid=123)
+        proc.poll.return_value = None
+        proc.wait.side_effect = [subprocess.TimeoutExpired("sync", 300), -9]
+        with patch("signal.signal") as change, patch("os.killpg") as send:
+            stop(proc)
+        for sig in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
+            change.assert_any_call(sig, signal.SIG_IGN)
+        self.assertEqual(send.call_args_list, [call(123, signal.SIGTERM), call(123, signal.SIGKILL)])
+        self.assertEqual(proc.wait.call_args_list, [call(timeout=300), call()])
+
+    def test_sync_review_reasons(self):
+        mod = runpy.run_path(str(ROOT / "host/bin/launch.py"))
+        reasons = mod["SYNC_REASONS"]
+        self.assertEqual(len(reasons), len(set(reasons)))
+        for reason in ("the production commit is not an ancestor of the SHA",
+                       "new external URLs require review"):
+            with tempfile.TemporaryFile() as log:
+                message = "backlog sync stopped: " + reason
+                log.write(f"autodeploy[demo]: {message}\n".encode())
+                self.assertEqual(mod["sync_failure"](log, "demo"), message)
+
+    def test_sync_does_not_print_tool_output(self):
+        reason = runpy.run_path(str(ROOT / "host/bin/launch.py"))["sync_failure"]
+        with tempfile.TemporaryFile() as log:
+            log.write(b"autodeploy[demo]: backlog sync stopped: secret-marker\n")
+            self.assertNotIn("secret-marker", reason(log, "demo"))
 
     def test_root_skips_only_launcher_fixtures(self):
         with patch("os.getuid", return_value=0):
@@ -429,6 +458,15 @@ class Projects(Fixture):
         self.assertFalse((self.base / "sourced").exists())
         return done.returncode, done.stdout
 
+    def test_sync_requires_matched_project_launch(self):
+        for extra in ([], ["--project", "myapp", "--check"], ["--list-projects"]):
+            code, _ = self.cli("--agent", "codex", "--sync-backlog", *extra)
+            self.assertEqual(code, 2)
+        code, output = self.cli("--agent", "codex", "--project", "myapp", "--sync-backlog")
+        self.assertEqual(code, 1, output)
+        self.assertIn("matching deployment", output)
+        self.assertFalse(self.log.exists())
+
     def start(self, project, agent="codex"):
         return self.cli("--project", project, "--agent", agent, "--cycles", "3", "--timeout", "20")
 
@@ -657,6 +695,16 @@ class Projects(Fixture):
         # Either allowed name is enough.
         self.deploy("myapp-codex", self.config["myapp"]["codex"]["workspace"])
         self.accept("PASS\n")
+
+    def test_sync_uses_matching_service_before_agent(self):
+        self.deploy("myapp-codex", self.config["myapp"]["codex"]["workspace"])
+        path = self.host / ".config/autodeploy/myapp-codex.conf"
+        path.write_text(path.read_text().splitlines()[0] + f"\ntouch {self.base}/matched\nexit 42\n")
+        code, output = self.cli("--agent", "codex", "--project", "myapp", "--sync-backlog")
+        self.assertEqual(code, 1, output)
+        self.assertIn("backlog sync failed", output)
+        self.assertTrue((self.base / "matched").exists())
+        self.assertFalse(self.log.exists())
 
     def test_deploy_service_per_agent(self):
         self.deploy("myapp", self.config["myapp"]["codex"]["workspace"])

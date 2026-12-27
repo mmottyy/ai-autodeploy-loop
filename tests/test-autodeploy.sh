@@ -785,6 +785,149 @@ run
 check "planted hooks: the deploy still ends ok" test "$(status_of "$sha")" = ok
 check "planted hooks: no hook or config command from the workspace ran" test -z "$(find "$T" -maxdepth 1 -name 'pwned-*')"
 
+if [ "$(id -u)" = 0 ] || [ "$(id -g)" = 0 ]; then
+  echo "skip: backlog sync requires non-root UID and GID"
+else
+# Run the isolated shell against disposable repositories with Docker stubbed.
+setup
+git -C "$T/work" remote remove origin
+echo '.deploy/' >>"$T/work/.git/info/exclude"
+echo 'deploy/' >>"$T/prod/.git/info/exclude"
+mkdir "$T/bin"
+cat >"$T/bin/docker" <<'STUB'
+#!/bin/sh
+set -eu
+if [ "$3" = info ]; then echo '[]'; exit 0; fi
+case " $* " in
+  *" image "*) case " $* " in *" --security-opt label=level:s0:c1,c2 "*) ;; *) exit 2 ;; esac ;;
+esac
+case " $* " in
+  *" --network=none "*" --entrypoint /bin/sh "*) [ "$3" = run ] || exit 2 ;;
+  *) exit 2 ;;
+esac
+while [ "$1" != --entrypoint ]; do shift; done
+shift 3
+cd "$TEST_WORK"
+exec sh "$@"
+STUB
+chmod +x "$T/bin/docker"
+export TEST_WORK="$T/work"
+sync_test() {
+  PATH="$T/bin:$PATH" sh "$SCRIPT" test --sync-backlog "$T/work" image label=level:s0:c1,c2
+}
+conf 'DEPLOY_CMD="sh deploy/release.sh"'
+cat >"$T/prod/deploy/release.sh" <<'STUB'
+set -eu
+test "${DEPLOY_EXIT:-0}" = 0
+git fetch -q origin main
+before=$(git rev-parse HEAD)
+git checkout -q --detach "$1"
+echo secret-marker
+if [ -e ../slow ]; then
+  trap 'sleep 0.2; git checkout -q --detach "$before"; touch ../rolled-back; exit 143' TERM
+  touch ../started
+  sleep 30
+fi
+test ! -e ../crash || exit 1
+echo "$1" >>../calls
+STUB
+git clone -q "$T/origin.git" "$T/pr"
+echo task >"$T/pr/BACKLOG.md"
+git -C "$T/pr" add .
+git -C "$T/pr" commit -qm backlog
+git -C "$T/pr" push -q origin main
+new=$(git -C "$T/pr" rev-parse HEAD)
+old=$(git -C "$T/work" rev-parse HEAD)
+echo "$old" >"$T/work/.deploy/request"
+mkdir -m 700 "$T/profile" "$HOME/.config/autoloop" "$HOME/.config/autoloop/projects" "$T/work/.autoloop"
+touch "$T/work/.autoloop/autoloop.sh" "$T/work/.autoloop/codex-cycle.sh" "$T/work/.autoloop/config"
+echo '.autoloop/' >>"$T/work/.git/info/exclude"
+project=$HOME/.config/autoloop/projects/test.json
+printf '{"codex":{"workspace":"%s/work","state":"%s/profile","image":"sha256:%064d"}}\n' "$T" "$T" 1 >"$project"
+chmod 600 "$project"
+launcher=$HERE/../run.sh
+sync_stop() {
+  if PATH="$T/bin:$PATH" "$launcher" --agent codex --project test --sync-backlog >"$T/screen" 2>&1; then exit 1; fi
+  check "sync: $1" grep -Fq "backlog sync stopped: $1" "$T/screen"
+  if grep -q secret-marker "$T/screen"; then exit 1; fi
+}
+sync_stop "pending request"
+touch "$T/work/.deploy/result-$old"
+if GL_EXIT=1 sync_test; then exit 1; fi
+touch "$T/work/local"
+sync_stop "uncommitted workspace changes"
+rm "$T/work/local"
+git -C "$T/work" commit -qm local --allow-empty
+local_sha=$(git -C "$T/work" rev-parse HEAD)
+sync_stop "unreleased workspace commits and upstream advanced"
+check "sync: local preserved" test "$(git -C "$T/work" rev-parse HEAD)" = "$local_sha"
+check "sync: upstream preserved" test "$(git --git-dir="$T/origin.git" rev-parse main)" = "$new"
+git -C "$T/work" checkout -qb retry "$old"
+git -C "$T/work" branch -m main saved
+git -C "$T/work" branch -m main
+
+touch "$T/slow"
+for mode in interrupt timeout; do
+  seconds=20
+  if [ "$mode" = timeout ]; then seconds=3; fi
+  PATH="$T/bin:$PATH" "$launcher" --agent codex --project test --sync-backlog --timeout "$seconds" >"$T/screen" 2>&1 &
+  pid=$!
+  for i in $(seq 1 100); do
+    [ ! -f "$T/started" ] || break
+    sleep 0.05
+  done
+  test -f "$T/started" || { cat "$T/screen"; exit 1; }
+  if [ "$mode" = interrupt ]; then kill -INT "$pid"; fi
+  status=0
+  wait "$pid" || status=$?
+  case "$mode:$status" in interrupt:130|timeout:124) ;; *) cat "$T/screen"; exit 1 ;; esac
+  check "sync: $mode shows rollback wait" grep -Fq "waiting up to 5 minutes" "$T/screen"
+  check "sync: $mode rollback finished" test -f "$T/rolled-back"
+  check "sync: $mode restored HEAD" test "$(git -C "$T/prod" rev-parse HEAD)" = "$old"
+  rm "$T/started" "$T/rolled-back"
+done
+rm "$T/slow"
+touch "$T/crash"
+sync_stop "deploy failed; check the private sync log"
+check "sync: unfinished deploy recorded" test "$(cat "$T/state/sync-deploying")" = "$new"
+check "sync: HEAD already advanced" test "$(git -C "$T/prod" rev-parse HEAD)" = "$new"
+rm "$T/crash"
+sync_test
+check "sync: marker cleared" test ! -e "$T/state/sync-deploying"
+sync_test
+check "sync: retry deploys only once" test "$(cat "$T/calls")" = "$new"
+check "sync: no request written" test "$(cat "$T/work/.deploy/request")" = "$old"
+check "sync: no result written" test ! -e "$T/work/.deploy/result-$new"
+# A later normal deployment can supersede a failed sync without retrying it.
+echo second >>"$T/pr/BACKLOG.md"
+git -C "$T/pr" commit -qam second
+git -C "$T/pr" push -q origin main
+if DEPLOY_EXIT=1 sync_test; then exit 1; fi
+failed_sha=$(git -C "$T/pr" rev-parse HEAD)
+check "sync: failed SHA recorded before normal deployment" test "$(cat "$T/state/sync-deploying")" = "$failed_sha"
+later=$(commit_work web/index.html later)
+request "$later"
+run
+check "sync: normal deployment advances production" test "$(status_of "$later")" = ok
+check "sync: production includes failed SHA" test "$(git -C "$T/prod" rev-parse HEAD)" = "$later"
+git -C "$T/pr" pull -q --ff-only origin main
+echo third >>"$T/pr/BACKLOG.md"
+git -C "$T/pr" commit -qam third
+git -C "$T/pr" push -q origin main
+new=$(git -C "$T/pr" rev-parse HEAD)
+sync_test
+check "sync: obsolete marker removed" test ! -e "$T/state/sync-deploying"
+check "sync: latest backlog deployed" test "$(git -C "$T/prod" rev-parse HEAD)" = "$new"
+check "sync: no obsolete redeploy" test "$(tail -n 2 "$T/calls")" = "$(printf '%s\n%s' "$later" "$new")"
+echo change >>"$T/pr/README.md"
+git -C "$T/pr" add .
+git -C "$T/pr" commit -qm other
+git -C "$T/pr" push -q origin main
+sync_stop "expected only BACKLOG.md"
+check "sync: even allowed non-backlog files stop" test "$(git -C "$T/work" rev-parse HEAD)" = "$new"
+
+fi
+
 # The only git operation on the workspace is a file:// fetch
 check "static: no git -C \"\$REPO\"" sh -c "! grep -nE 'git[^#]*-C *\"?\\\$\\{?REPO' '$SCRIPT'"
 check "static: \$REPO is never used with --git-dir, --work-tree or cd" sh -c "! grep -nE '(--git-dir|--work-tree|GIT_DIR|GIT_WORK_TREE)=\"?\\\$\\{?REPO|cd +\"?\\\$\\{?REPO' '$SCRIPT'"
