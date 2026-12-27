@@ -176,6 +176,52 @@ systemctl --user enable --now autodeploy@$N.path autodeploy@$N.timer
 In the dev container: put `.autoloop/config` and `.autoloop/verify.sh` in the project, then run
 `MAX_CYCLES=1 container/autoloop.sh` inside tmux ([docs/container.md](docs/container.md)).
 
+## Start a guarded loop from the host
+
+Run `./run.sh` from a trusted, separate checkout on a Linux host (Python 3.12,
+local Docker Engine 29 at `/var/run/docker.sock`, non-root user with Docker access).
+The host deployment service must already be set up. A successful cycle can
+trigger its normal push and deployment. The launcher never pushes or deploys.
+
+Prepare a reviewed local image and a clean, standalone development clone without
+Git remotes following [Codex](docs/codex.md) or [Claude Code](docs/claude.md).
+Install the matching `container/config.<agent>.example` as `.autoloop/config`
+and keep the wrapper guard enabled. The config selects the cycle and verification
+commands. The selected agent must match. Existing in-container entry points still work.
+
+```sh
+# Set these once in the trusted host shell. Use your own reviewed image tags.
+export APP_WORKSPACE="$HOME/myapp-dev"
+export AUTOLOOP_CODEX_STATE="$HOME/myapp-codex-home"
+export AUTOLOOP_CODEX_IMAGE="$(docker image inspect -f '{{.Id}}' myapp-codex:reviewed)"
+./run.sh --agent codex --cycles 1 --timeout 3600
+
+# Alternative for a Claude-configured clone
+export APP_WORKSPACE="$HOME/myapp-claude-dev"
+export AUTOLOOP_CLAUDE_STATE="$HOME/myapp-claude-home"
+export AUTOLOOP_CLAUDE_IMAGE="$(docker image inspect -f '{{.Id}}' myapp-claude:reviewed)"
+./run.sh --agent claude
+```
+
+Use dedicated, user-owned directories without group/other write access or
+symlinks. Give each agent a separate private HOME (0700). Sign in first with
+`codex login` (ChatGPT) or `claude auth login` in an isolated setup container
+using that HOME. Codex needs `.codex/config.toml`. Claude needs a CLI supporting
+`claude auth status`. Neither mount nor image may contain host credentials,
+sockets or unrelated data. Review the mount sources and their parents. Use
+absolute paths with letters, digits, slash, dot, underscore and hyphen only.
+On SELinux hosts prepare approved labels beforehand. No automatic relabeling.
+Stop other development containers using these directories before launching.
+
+The launcher locks both directories, creates a fresh container with two bind
+mounts, checks isolation and login, then invokes the existing loop. Defaults
+are one cycle and 3600 seconds total before cleanup. Ctrl-C interrupts it.
+Only stage messages and exit codes are shown. The loop's exit status is
+returned (launcher timeout 124, Ctrl-C 130). The launcher stops and removes
+its own container, preserving both directories. After a daemon outage, forced
+kill or timeout, check for leftover containers and pending deployment requests
+before retrying. Stopping the loop cannot recall an issued deployment request.
+
 ## Settings
 
 Host: `~/.config/autodeploy/<name>.conf` (sourced as shell; see `host/config/example.conf`).

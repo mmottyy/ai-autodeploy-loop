@@ -167,6 +167,49 @@ systemctl --user enable --now autodeploy@$N.path autodeploy@$N.timer
 開発コンテナでは、プロジェクトに `.autoloop/config` と `.autoloop/verify.sh` を置き、
 tmux の中で `MAX_CYCLES=1 container/autoloop.sh` から始める（[docs/container.md](docs/container.md)）。
 
+## ホストから開発ループを起動する
+
+Linux ホストの信頼済みチェックアウトで実行する。開発クローンとは別に置く。
+Python 3.12、ローカル Docker Engine 29（`/var/run/docker.sock`）、Docker を使用できる
+非 root ユーザーを想定する。既存の配布サービスを先に設定する。起動コマンド自体は
+push や配布を行わないが、ループが出す要求によって通常の自動配布が実行される。
+
+[Codex](docs/codex.ja.md) または [Claude Code](docs/claude.ja.md) に従い、確認済みの
+ローカルイメージと、リモートも未コミット変更もない独立した開発クローンを用意する。
+対応する `container/config.<agent>.example` を `.autoloop/config` として配置し、
+ガードを有効にする。選択したエージェントと設定が一致した場合に既存の
+`AUTOLOOP_CYCLE_CMD` と検証設定を使う。従来のコンテナ内からの起動も引き続き使える。
+
+```sh
+# 確認済みのイメージ名と専用ディレクトリに合わせて設定する
+export APP_WORKSPACE="$HOME/myapp-dev"
+export AUTOLOOP_CODEX_STATE="$HOME/myapp-codex-home"
+export AUTOLOOP_CODEX_IMAGE="$(docker image inspect -f '{{.Id}}' myapp-codex:reviewed)"
+./run.sh --agent codex --cycles 1 --timeout 3600
+
+# Claude 用の開発クローンを使う場合
+export APP_WORKSPACE="$HOME/myapp-claude-dev"
+export AUTOLOOP_CLAUDE_STATE="$HOME/myapp-claude-home"
+export AUTOLOOP_CLAUDE_IMAGE="$(docker image inspect -f '{{.Id}}' myapp-claude:reviewed)"
+./run.sh --agent claude
+```
+
+両ディレクトリは実行者が所有し、グループや他ユーザーの書き込みを禁止する。
+リンクを避け、英数字と `/._-` だけを使った絶対パスを指定する。各エージェント専用の
+HOME（0700）を分け、隔離した準備用コンテナで同じ HOME を使い、事前に
+`codex login`（ChatGPT）または `claude auth login` を済ませる。Codex には
+`.codex/config.toml`、Claude には `claude auth status` 対応版が必要。
+イメージとマウント元にはホストの鍵、ソケット、無関係なデータを入れない。
+親ディレクトリも確認する。SELinux 環境では許可されたラベルを事前に用意する。
+自動でラベルを変更しない。同じ領域を使う他の開発コンテナは先に停止する。
+
+両領域をロックし、2か所だけをマウントする専用コンテナを作成して、隔離と認証を
+確認後にループを実行する。既定は1回、後片付けを除く全体の制限時間は3600秒。
+表示は進行状況と終了コードに限定する。終了時には今回のコンテナだけを停止・削除し、
+両領域は保持する。通常はループの終了コードを返す。起動側のタイムアウトは124、
+Ctrl-C は130。デーモン障害、強制終了、時間切れの後は再起動前に残存コンテナと
+未処理の配布要求を確認する。ループ停止後も発行済みの配布要求は取り消されない。
+
 ## 設定項目
 
 ホスト: `~/.config/autodeploy/<名前>.conf`（シェルとして読み込む。例は `host/config/example.conf`）。
