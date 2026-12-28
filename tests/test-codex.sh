@@ -57,6 +57,37 @@ case $operation in
     [ "$1 $2" = 'list --json' ]
     if [ "$MODE" = active-mcp ]; then printf '[{}]\n'; else printf '[]\n'; fi
     exit 0 ;;
+  app-server)
+    [ "$*" = '-c skills.bundled.enabled=false' ]
+    read -r request
+    case $request in *'"initialize"'*) ;; *) exit 2 ;; esac
+    echo 'fixture-secret' >&2
+    echo '{"method":"remoteControl/status/changed","params":{}}'
+    echo '{"id":1,"result":{"codexHome":"fixture-secret"}}'
+    read -r request
+    [ "$request" = '{"method": "initialized"}' ]
+    read -r request
+    case $request in *'"account/rateLimits/read"'*) ;; *) exit 2 ;; esac
+    allowed=true used=20
+    case $MODE in
+      limited-*) allowed=false used=100 ;;
+      quota) if [ -e "$CASE/calls" ]; then allowed=false used=100; fi ;;
+      usage-null) allowed=null used=100 ;;
+      usage-error) echo '{"id":2,"error":{"code":-32600,"message":"fixture-secret"}}'; exit 0 ;;
+      usage-bad) echo 'fixture-secret {'; exit 0 ;;
+      usage-exit) exit 1 ;;
+      usage-hang)
+        setsid sh -c 'trap "" TERM; echo "$$" >"$CASE/tool.pid"; exec sleep 20' &
+        wait ;;
+      usage-skills) mkdir -p "$CODEX_HOME/skills"; echo changed >"$CODEX_HOME/skills/new" ;;
+    esac
+    reset=$(($(date +%s) + 3600))
+    if [ "$MODE" = limited-badtime ]; then reset=99999999999; fi
+    echo "$reset" >"$CASE/reset"
+    printf '{"id":2,"result":{"accountId":"fixture-secret","ordinaryUsageAllowed":%s,"rateLimits":{"primary":{"usedPercent":%s,"resetsAt":%s},"secondary":null}}}\n' "$allowed" "$used" "$reset"
+    # A real server stays up until its client leaves.
+    cat >/dev/null
+    exit 0 ;;
   login)
     [ "$1" = status ]
     [ -z "${OPENAI_API_KEY:-}${CODEX_API_KEY:-}${CODEX_ACCESS_TOKEN:-}" ]
@@ -93,7 +124,7 @@ case $MODE in
     setsid sh -c 'trap "" TERM; echo "$$" >"$CASE/tool.pid"; exec sleep 20' &
     wait ;;
   exit) echo fixture-secret; exit 3 ;;
-  quota) echo 'You have reached your usage limit: fixture-secret' >&2; exit 1 ;;
+  quota) echo partial >>app.txt; echo 'You have reached your usage limit: fixture-secret' >&2; exit 1 ;;
   no-json) exit 0 ;;
   bad-json) printf '%s' '{"status": "ready" fixture-secret' >"$response"; exit 0 ;;
   bad-status) printf '%s' '{"status":"fixture-secret"}' >"$response"; exit 0 ;;
@@ -156,7 +187,10 @@ setup() {
   # shellcheck disable=SC2016
   sed -e 's|"/\.dockerenv"|"$CASE/docker-marker"|' -e 's| /proc/self/status| "$CASE/process-status"|' \
     "$ROOT/container/codex-cycle.sh" >.autoloop/codex-cycle.sh
-  cp "$ROOT/container/codex-supervise.py" .autoloop/
+  cp "$ROOT/container/codex-supervise.py" "$ROOT/container/codex-usage.py" .autoloop/
+  if [ "$MODE" = usage-hang ]; then
+    sed -i 's/codex-supervise.py 30 /codex-supervise.py 1 /' .autoloop/codex-cycle.sh
+  fi
   cat >"$CASE/process-status" <<'EOF'
 Uid: 1000 1000 1000 1000
 CapPrm: 0000000000000000
@@ -248,6 +282,17 @@ run() {
   fi
 }
 
+# The cycle itself succeeded: the loop published a request and then found no host.
+check_no_result() {
+  if [ "$code" -eq 1 ] && [ -f .deploy/request ] && grep -qF 'no deploy result within' "$CASE/log"; then
+    echo "ok - $MODE"
+  else
+    echo "FAIL ($MODE): expected a deploy request; got exit $code"
+    cat "$CASE/log"
+    exit 1
+  fi
+}
+
 check_stop() {
   if [ "$code" -eq "${2:-1}" ] && [ ! -e .deploy/request ] && grep -qF "$1" "$CASE/log"; then
     echo "ok - $MODE"
@@ -273,7 +318,7 @@ done
 setup isolation-lost-after-login
 run
 check_stop 'the cycle reported an error'
-[ "$(cat "$CASE/codex-operations")" = "$(printf 'mcp\nmcp\nlogin')" ]
+[ "$(cat "$CASE/codex-operations")" = "$(printf 'mcp\nmcp\nlogin\napp-server\napp-server')" ]
 [ "$(git rev-parse HEAD)" = "$original" ]
 
 for mode in ready state legacy-acceptance-file; do
@@ -392,7 +437,48 @@ first=$(sed -n '1p' "$CASE/handled")
 echo 'ok - two cycles archive only the acknowledged request'
 
 
-for mode in exit quota secret-scan error; do
+# Without included usage: no prompt, no branch, a clean workspace and exit 75.
+for mode in limited-known limited-badtime; do
+  setup "$mode"
+  run
+  if [ "$mode" = limited-known ]; then
+    reset=$(date -u -d "@$(cat "$CASE/reset")" +%Y-%m-%dT%H:%M:%SZ)
+    check_stop "stopping: the agent usage limit is reached (resets at $reset)" 75
+    jq -e --arg reset "$reset" '.status == "usage-limited" and .resets_at == $reset' .deploy/cycle.json >/dev/null
+  else
+    check_stop 'the agent usage limit is reached (reset time unknown)' 75
+  fi
+  [ ! -e "$CASE/calls" ] && [ "$(git rev-parse HEAD)" = "$original" ]
+  [ "$(git branch --format='%(refname:short)')" = main ] && [ -z "$(git status --porcelain)" ]
+done
+
+# The usage runs out in the middle of a cycle.
+setup quota
+run
+check_stop 'the agent usage limit is reached (resets at ' 75
+[ "$(wc -l <"$CASE/calls")" -eq 1 ] && [ "$(git rev-parse HEAD)" = "$original" ]
+[ "$(git branch --show-current)" = main ] && [ -z "$(git status --porcelain)" ]
+[ "$(git log -1 --format=%s "$(git branch --list 'feat/*' --format='%(refname:short)')")" = 'wip: usage-limited: First task' ]
+grep -qxF -- '- [ ] First task' BACKLOG.md
+
+# An unreadable state never counts as a limit, and never blocks a start by hand.
+for mode in usage-null usage-error usage-bad usage-exit usage-hang; do
+  setup "$mode"
+  run
+  check_no_result
+  [ "$(wc -l <"$CASE/calls")" -eq 1 ]
+  grep -qF 'could not read the Codex usage state' "$CASE/log"
+  if [ "$mode" = usage-hang ]; then
+    [ ! -e "/proc/$(cat "$CASE/tool.pid")" ]
+  fi
+done
+
+setup usage-skills
+run
+check_stop 'a watched file'
+[ ! -e "$CASE/calls" ]
+
+for mode in exit secret-scan error; do
   setup "$mode"
   run
   check_stop 'the cycle reported an error'

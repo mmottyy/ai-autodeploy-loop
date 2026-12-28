@@ -88,9 +88,27 @@ codex_cli() {
     --disable hooks --disable apps --disable plugins "$@"
   if [ "$subcommand" = exec ]; then
     python3 -I .autoloop/codex-supervise.py "${AUTOLOOP_CODEX_TIMEOUT:-900}" "$@"
+  elif [ "$subcommand" = app-server ]; then
+    python3 -I .autoloop/codex-supervise.py 30 python3 -I .autoloop/codex-usage.py "$@"
   else
     "$@" 9>&-
   fi
+}
+
+# Prints "allowed", "limited", "limited <UTC time>" or "unknown". Reading must not change a watched file, so the
+# bundled skills (written to CODEX_HOME/skills by default) stay off here.
+codex_usage() {
+  usage=$(codex_cli app-server -c skills.bundled.enabled=false 2>/dev/null) || usage=unknown
+  case $usage in
+    allowed | limited) printf '%s\n' "$usage" ;;
+    "limited "*)
+      reset=${usage#limited }
+      case $reset in
+        "" | *[!0123456789]*) echo limited ;;
+        *) date -u -d "@$reset" '+limited %Y-%m-%dT%H:%M:%SZ' 2>/dev/null || echo limited ;;
+      esac ;;
+    *) echo unknown ;;
+  esac
 }
 
 codex_lock_workspace() {
@@ -153,6 +171,7 @@ codex_preflight() (
     claude_preflight
     exit
   fi
+  [ -f .autoloop/codex-usage.py ] && [ ! -L .autoloop/codex-usage.py ] || exit 1
   # Keep this unattended profile free of local execution rules and MCP servers.
   for rules in "$CODEX_HOME/rules" /etc/codex/rules; do
     [ ! -L "$rules" ] || exit 1
@@ -240,9 +259,11 @@ scan_staged() {
 report() {
   [ -d .deploy ] && [ ! -L .deploy ] || fail "invalid report directory"
   report_tmp=$(mktemp .deploy/.cycle.XXXXXX)
-  jq -n --arg status "$1" --arg sha "${2:-}" --arg item "$item" --arg summary "${3:-}" '
+  jq -n --arg status "$1" --arg sha "${2:-}" --arg item "$item" --arg summary "${3:-}" \
+    --arg resets_at "${resets_at:-}" '
     {status: $status, item: $item, summary: $summary}
     + (if $status == "ready" then {sha: $sha} else {} end)
+    + (if $status == "usage-limited" and $resets_at != "" then {resets_at: $resets_at} else {} end)
   ' >"$report_tmp"
   mv -fT -- "$report_tmp" .deploy/cycle.json
   exit 0
@@ -273,6 +294,21 @@ stop_on_feature() {
   check_policy
   preserve_work "$1"
   report "$1" "" "$2"
+}
+
+# Succeeds only when Codex itself says that the included usage is used up.
+usage_limited() {
+  [ "$agent" = codex ] || return 1
+  usage=$(codex_usage)
+  resets_at=
+  case $usage in
+    limited) ;;
+    "limited "*) resets_at=${usage#limited } ;;
+    unknown)
+      printf '%s\n' "codex cycle: could not read the Codex usage state" >&2
+      return 1 ;;
+    *) return 1 ;;
+  esac
 }
 
 check_policy() {
@@ -310,6 +346,7 @@ codex_main() {
   printf '[extend]\nuseDefault = true\n' >"$scratch/gitleaks.toml"
 
   item=
+  resets_at=
   [ -f BACKLOG.md ] && [ ! -L BACKLOG.md ] && [ "$(stat -c %h -- BACKLOG.md)" -eq 1 ] ||
     report needs-human "" "BACKLOG.md must be a regular file"
   cp BACKLOG.md "$scratch/backlog"
@@ -342,6 +379,12 @@ codex_main() {
       report needs-human "" "ChatGPT login required"
     fi
   fi
+  # Before the first prompt: no branch and no model call without included usage.
+  if usage_limited; then
+    check_policy
+    report usage-limited "" "Codex usage limit reached; nothing was started"
+  fi
+  check_policy
   feature="feat/autocycle-$(date -u +%Y%m%d-%H%M%S)-$$"
   git_quiet switch --no-track -c "$feature" || report error "" "Could not create the feature branch"
 
@@ -363,7 +406,11 @@ codex_main() {
     124 | 137)
       printf '%s\n' "$agent cycle: execution timed out or was killed" >&2
       stop_on_feature error "$agent_name execution timed out or was killed" ;;
-    *) stop_on_feature error "$agent_name exec failed (check login, usage limits and connectivity)" ;;
+    *)
+      if usage_limited; then
+        stop_on_feature usage-limited "Codex usage limit reached; partial work is kept on $feature"
+      fi
+      stop_on_feature error "$agent_name exec failed (check login, usage limits and connectivity)" ;;
   esac
   [ -s "$scratch/response.json" ] || fail "no cycle.json ($agent_name returned no report)"
   status=$(jq -ers '

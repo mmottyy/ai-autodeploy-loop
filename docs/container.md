@@ -39,7 +39,7 @@ repository root.
 2. Check the watched files, `MAX_CYCLES`, the branch, and a clean working tree.
 3. Remove `.deploy/cycle.json` and run `AUTOLOOP_CYCLE_CMD` with stdin from `/dev/null`.
 4. Check the watched files again. Read `.deploy/cycle.json`:
-   `ready` goes on; `no-work` stops with exit 0; `test-failed`, `needs-dependency`, `needs-human`, `error`,
+   `ready` goes on; `no-work` stops with exit 0; `usage-limited` stops with exit 75 (try again later); `test-failed`, `needs-dependency`, `needs-human`, `error`,
    or anything else stops with exit 1.
 5. The `sha` must be 40 hex digits and the head of `main`; the tree must be clean and on `main`.
 6. Run `AUTOLOOP_VERIFY_CMD` again in the loop (stdin `/dev/null`), then check the watched files again
@@ -51,7 +51,7 @@ repository root.
 ### The cycle's contract
 
 - It ends by writing `.deploy/cycle.json`:
-  `{"status": "ready|no-work|test-failed|needs-dependency|needs-human|error", "sha": "<40 hex, ready only>", "item": "...", "summary": "..."}`
+  `{"status": "ready|no-work|usage-limited|test-failed|needs-dependency|needs-human|error", "sha": "<40 hex, ready only>", "item": "...", "summary": "...", "resets_at": "<UTC, YYYY-MM-DDTHH:MM:SSZ, optional, usage-limited only>"}`
 - For `ready`, the work is merged into `main` (fast-forward) and committed; the working tree is clean.
 - It **never** reads or writes `.deploy/request` or `.deploy/result-*`.
 - It does not change any watched file.

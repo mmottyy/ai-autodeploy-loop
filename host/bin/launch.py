@@ -1,6 +1,7 @@
 """One disposable local Docker container per guarded autoloop run."""
 import argparse
 from collections import namedtuple
+from datetime import datetime, timezone
 import errno
 import fcntl
 import json
@@ -469,6 +470,19 @@ def show_events(log):
             print(line.decode("ascii"), end="", flush=True)
 
 
+def usage_limit(log):
+    """The loop's own message for exit 75, with the reset in the host's time zone."""
+    log.seek(0)
+    times = re.findall(rb"^\[autoloop [0-9: -]+\] stopping: the agent usage limit is reached "
+                       rb"\(resets at ([0-9TZ:-]{20})\)$", log.read()[-8192:], re.MULTILINE)
+    message = "usage limit reached; nothing is broken, start again after the reset"
+    try:
+        reset = datetime.strptime(times[-1].decode(), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        return f"{message} at {reset.astimezone():%Y-%m-%d %H:%M %Z}"
+    except (IndexError, ValueError, OverflowError):
+        return message
+
+
 def check(args):
     """Static checks only: no container, no project code, no write to either mount."""
     print(f"Project: {args.project or '(environment)'}\nAgent: {args.agent}\n")
@@ -774,6 +788,10 @@ def launch(args):
         with private_log(work, state) as log:
             try:
                 docker(*execute, "python3", "-I", "-c", RUN_LOOP, log=log)
+            except Failure as error:
+                if error.code == 75:
+                    raise Failure(usage_limit(log), 75) from None
+                raise
             finally:
                 show_events(log)
     finally:

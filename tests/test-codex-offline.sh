@@ -11,7 +11,8 @@ mkdir -m 700 "$offline_dir/state" "$offline_dir/tmp" "$offline_dir/app"
 cp "$root/examples/codex/config.toml.example" "$offline_dir/state/config.toml"
 git init -q "$offline_dir/app"
 mkdir "$offline_dir/app/.autoloop"
-cp "$root/container/codex-cycle.sh" "$root/container/codex-supervise.py" "$offline_dir/app/.autoloop/"
+cp "$root/container/codex-cycle.sh" "$root/container/codex-supervise.py" \
+  "$root/container/codex-usage.py" "$offline_dir/app/.autoloop/"
 printf '{"auth_mode":"apikey","OPENAI_API_KEY":"offline-synthetic-fixture"}\n' >"$offline_dir/state/auth.json"
 cd "$offline_dir/app"
 export CODEX_HOME="$offline_dir/state" TMPDIR="$offline_dir/tmp"
@@ -44,6 +45,11 @@ echo 'ok - real CLI kept project-local config untrusted'
 login=$(codex_cli login status 2>&1) || true
 if printf '%s\n' "$login" | grep -qxF 'Logged in using ChatGPT'; then exit 1; fi
 echo 'ok - real CLI did not recognize a synthetic API key as ChatGPT auth'
+
+before=$(codex_guard | LC_ALL=C sort | sha256sum)
+[ "$(codex_usage)" = unknown ]
+[ "$(codex_guard | LC_ALL=C sort | sha256sum)" = "$before" ]
+echo 'ok - real CLI answered the usage read without touching a watched file'
 
 mkdir "$offline_dir/gitleaks"
 printf '[extend]\nuseDefault = true\n' >"$offline_dir/gitleaks/gitleaks.toml"
