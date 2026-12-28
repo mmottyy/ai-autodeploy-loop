@@ -31,7 +31,7 @@ elif cmd == "exec":
     if args[1] == "-i" and Path(os.environ["HOME"], "lost").exists():
         Path(os.environ["HOME"], "waiting").touch()
         time.sleep(1)
-        sys.exit(125)
+        sys.exit(int(Path(os.environ["HOME"], "lost").read_text()))
     if args[1] == "-i":
         os.execv("/bin/sh", ["sh", *args[4:]])
     assert os.path.samefile(".deploy/.codex-loop.lock", "/proc/"+args[1]+"/fd/8")
@@ -310,16 +310,34 @@ case " $* " in *" push "*) exit 1 ;; esac
             ("scan", {}, rollback, release, "gitleaks found a secret"),
             # The helper dies without a word: the result is unknown.
             ("killed", {}, "#!/bin/sh\ntrap 'kill -9 $(cut -d\" \" -f5 /proc/$$/stat); exit' TERM\n" + wait, release, "backlog sync failed"),
+            ("push", {"refuse": ""}, scan, release, "backlog push failed"),
+            # The output of the command must not matter: no newline at its end, or our own words in it.
+            ("rollback without a newline", {}, scan, rollback.replace("exit 1", "printf 50 >&2\nexit 1"),
+             "deploy failed"),
+            ("scan without a newline", {}, rollback.replace("exit 1", "printf 50 >&2\nexit 1"), release,
+             "gitleaks found a secret"),
+            # The whole helper has to notice when the shell around the command dies.
+            ("wrapper killed", {}, scan, "#!/bin/sh\ntrap 'kill -9 $PPID; exit' TERM\n" + wait, "deploy failed"),
             # The workspace update defers the signal and then fails.
-            ("workspace", {"lost": ""}, scan, release, "cannot update the workspace"),
+            ("workspace", {"lost": "125"}, scan, release, "cannot update the workspace"),
+            ("workspace 143", {"lost": "143"}, scan, release, "cannot update the workspace"),
             ("rollback", {}, scan, rollback, "deploy failed"),
             # A deployment cut off in the middle: nobody knows whether it had failed before.
             ("deploy", {}, scan, "#!/bin/sh\n" + wait, "deploy failed"),
         )
+        git = shutil.which("git")
+        self.script("git", f"""#!/bin/sh
+case " $* " in *" push "*) if test -e "$HOME/refuse"; then
+  trap : TERM; touch "$HOME/waiting"; sleep 1 || :; printf 50 >&2; exit 1
+fi ;; esac
+exec "{git}" "$@"
+""")
         shutil.copytree(self.root/"bare", self.root/"bare.saved")
         for name, files, scanner, deploy, reason in cases:
             with self.subTest(name=name):
                 shutil.rmtree(self.root/".local/state/autoloop", ignore_errors=True)
+                for file in ("slow", "lost", "refuse"):
+                    (self.root/file).unlink(missing_ok=True)
                 for file, text in files.items():
                     (self.root/file).write_text(text)
                 self.script("scan", scanner)
@@ -340,6 +358,24 @@ case " $* " in *" push "*) exit 1 ;; esac
                     self.assertEqual((code, state["status"]), (0, "stopped"), output)
                     self.assertNotIn("autoloop: ", output)
                 self.assertFalse((self.root/"calls").exists())
+
+    def test_a_rejected_task_outranks_the_interruption(self):
+        """backlog.py has decided, and the signal arrives before the shell can look at the result."""
+        self.enable_auto()
+        self.publish("known\u202e")
+        python = shutil.which("python3")
+        self.script("python3", f"""#!/bin/sh
+case " $* " in
+  *backlog.py*) trap : TERM; code=0; "{python}" "$@" || code=$?
+    printf 50 >&2; touch "$HOME/waiting"; sleep 1 || :; exit $code ;;
+esac
+exec "{python}" "$@"
+""")
+        code, output, state = self.auto(interrupt=True)
+        self.assertEqual((code, state["status"]), (1, "stopped"), output)
+        self.assertIn("unsupported characters in backlog task", state["reason"])
+        for _ in range(2):
+            self.assertEqual(self.auto()[2]["status"], "stopped")
 
     def test_clean_interruption_of_an_import_is_reconciled(self):
         self.enable_auto()

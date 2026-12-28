@@ -507,6 +507,7 @@ case " \$* " in *" switch main "*) exit 1 ;; esac
 exec "$real_git" "\$@"
 EOF
     chmod +x "$CASE/bin/git"
+    # shellcheck disable=SC2030 # local on purpose
     (PATH="$CASE/bin:$PATH"; run; echo "$code" >"$CASE/code")
     code=$(cat "$CASE/code")
   else
@@ -549,6 +550,32 @@ for mode in interrupt interrupt-policy; do
     check_stop 'interrupted, and a watched file' 130
   fi
 done
+
+# The host reads whole lines. The output of a verifier must not hide the reason, nor a late signal replace it.
+setup partial-output
+cat >>.autoloop/config <<'EOF'
+AUTOLOOP_VERIFY_CMD='printf 50; exit 1'
+EOF
+# This rm stands for the cleanup on exit: the signal arrives after the loop has said why it stops.
+mkdir -p "$CASE/bin"
+cat >"$CASE/bin/rm" <<EOF
+#!/bin/sh
+case "\$*" in "-rf -- /tmp/autoloop-codex."*) kill -TERM "\$PPID"; sleep 0.2 ;; esac
+exec $(command -v rm) "\$@"
+EOF
+chmod +x "$CASE/bin/rm"
+git commit -qam 'partial output'
+run_with_stub() (
+  # shellcheck disable=SC2030,SC2031 # local on purpose
+  export PATH="$CASE/bin:$PATH"
+  run
+  exit "$code"
+)
+code=0
+run_with_stub || code=$?
+check_stop 'verification failed before the first cycle'
+grep -qE '^\[autoloop [0-9: -]+\] stopping: verification failed' "$CASE/log"
+if grep -qE '\] interrupted$' "$CASE/log"; then exit 1; fi
 
 setup usage-skills
 run

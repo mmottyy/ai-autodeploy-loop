@@ -26,6 +26,8 @@ log() {
 }
 
 stop() {
+  trap '' HUP INT TERM # the result is known; a late signal must not add "interrupted"
+  echo                 # the output before may lack its last newline
   log "stopping: $1"
   if [ "${GUARD_CODEX:-no}" != yes ] && [ ! -L .deploy ] &&
     [ -f .deploy/cycle.json ] && [ ! -L .deploy/cycle.json ]; then
@@ -39,6 +41,7 @@ stop() {
 # shellcheck disable=SC2329 # called by the trap in main
 interrupted() {
   trap '' HUP INT TERM
+  echo # the output before may lack its last newline
   if [ -z "${BASE:-}" ] || [ "$(guard_hash)" = "$BASE" ]; then
     log "interrupted"
   else

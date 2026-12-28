@@ -762,7 +762,6 @@ def check(args):
 # Only render our own literals. The private log may contain arbitrary tool output.
 SYNC_REASONS = (
     "ambiguous import remote",
-    "invalid backlog changes",
     "changes outside Next are not allowed",
     "only unchecked task additions are allowed",
     "unsupported characters in backlog task",
@@ -808,7 +807,9 @@ SYNC_REASONS = (
     "gitleaks found a secret (or could not run). Nothing was pushed",
     "files outside the allowlist changed. Review, then deploy with --reviewed",
     "merge commits since the last deploy. Review, then deploy with --reviewed",
-    "cannot update the workspace",  # last: a more precise reason wins
+    # Last: a more precise reason wins.
+    "invalid backlog changes",
+    "cannot update the workspace",
 )
 
 
@@ -842,17 +843,6 @@ def stop_sync(proc):
         proc.wait()
 
 
-def sync_reported_failure(log):
-    """Whether the helper reported any failure, also one we do not print."""
-    log.seek(0)
-    while True:
-        line = log.readline(4096)
-        if not line:
-            return False
-        if re.match(rb"(?:autodeploy\[[a-z0-9-]+\]: )?backlog sync stopped: ", line):
-            return True
-
-
 def run_sync(command, log, service, deadline, **options):
     """Run the deploy helper to its end. Its result always comes before an interruption.
 
@@ -874,8 +864,9 @@ def run_sync(command, log, service, deadline, **options):
                 pass
     if timeout:
         raise subprocess.TimeoutExpired("sync", 0)
-    # The helper exits with 143 only when it was cut off without a failure. Anything else is unknown.
-    cut_off = signals and proc.returncode == 143 and not sync_reported_failure(log)
+    # Only the exit code counts: 143 means cut off, and nothing had failed. The log is no evidence, because
+    # it also holds the output of other commands. It only supplies the text of the reason.
+    cut_off = signals and proc.returncode == 143
     if proc.returncode and not cut_off:
         for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             signal.signal(sig, signal.SIG_IGN)
