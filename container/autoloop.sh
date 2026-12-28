@@ -26,12 +26,28 @@ log() {
 }
 
 stop() {
+  trap '' HUP INT TERM # the result is known; a late signal must not add "interrupted"
+  echo                 # the output before may lack its last newline
   log "stopping: $1"
   if [ "${GUARD_CODEX:-no}" != yes ] && [ ! -L .deploy ] &&
     [ -f .deploy/cycle.json ] && [ ! -L .deploy/cycle.json ]; then
     log "cycle.json: $(cat .deploy/cycle.json)"
   fi
   exit "${2:-1}"
+}
+
+# A signal ends the run without a result. Say so only when nothing needs a human: the next start records
+# new hashes and would no longer notice a watched file that changed in this run.
+# shellcheck disable=SC2329 # called by the trap in main
+interrupted() {
+  trap '' HUP INT TERM
+  echo # the output before may lack its last newline
+  if [ -z "${BASE:-}" ] || [ "$(guard_hash)" = "$BASE" ]; then
+    log "interrupted"
+  else
+    log "stopping: interrupted, and a watched file (permissions, instructions, config, this script) changed. A human should check"
+  fi
+  exit 130
 }
 
 is_sha() {
@@ -179,7 +195,7 @@ load_config() {
     # Give each run its own temporary directory.
     TMPDIR=$(mktemp -d /tmp/autoloop-codex.XXXXXX)
     trap 'rm -rf -- "$TMPDIR"' EXIT
-    trap 'exit 130' HUP INT TERM
+    trap interrupted HUP INT TERM
     export TMPDIR
     export CODEX_HOME
     # Subscription logins only: API keys in the environment would switch billing and widen exposure.

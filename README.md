@@ -53,6 +53,7 @@ and the agent only edits files: set `AUTOLOOP_AGENT=claude` ([guide](docs/claude
 - Loop: `Ctrl+C` in the terminal where you started it: on the host for `run.sh` (it also removes its container), or in the
   container for `autoloop.sh`. The loop also stops by itself on any failure, `needs-human`, or the cycle limit.
   A deploy request that was already written is still handled by the host.
+- Automatic starts, if enabled: `./auto.sh --pause`. [More ways](#look-at-it-and-stop-it)
 - Host (stops all deploys for the project, including requests already written):
   ```
   systemctl --user disable --now autodeploy@myapp.path autodeploy@myapp.timer
@@ -140,6 +141,7 @@ only after its own verification passes.
 | `host/systemd/autodeploy@.path` `.service` `.timer` | template units (instance name = project name). The timer is a safety net for requests the path unit missed |
 | `host/config/example.conf` | example of `~/.config/autodeploy/<name>.conf`, every setting commented |
 | `run.sh`, `host/bin/launch.py` | host launcher: runs the loop in a fresh isolated container |
+| `auto.sh`, `host/bin/auto.py`, `host/systemd/autoloop@.*`, `host/config/auto.example.json` | optional: looks for tasks every 10 minutes and starts at most one cycle |
 | `host/config/project.example.json` | example of `~/.config/autoloop/projects/<name>.json` for `run.sh --project` |
 | `container/autoloop.sh` | the loop in the dev container |
 | `container/config.example` `verify.sh.example` | examples of `.autoloop/config` and `.autoloop/verify.sh` |
@@ -430,6 +432,75 @@ locks. Use `--diagnose` and preserve any changes or commits before restarting. S
 To add another project, prepare its own workspace, state, image and deploy service as for the first one, then add one
 file. On SELinux hosts, mount the new workspace and state together with `:Z` in one setup container. Do not mount directories of
 different projects in the same container: they would get the same category. After an image rebuild, update `image`.
+
+### Start automatically: `auto.sh`
+
+Notices new tasks and starts the loop by itself. **Off by default**: it runs only for a project with its own settings
+file. Codex only.
+
+A systemd timer calls `./auto.sh NAME` every 10 minutes. One step imports new tasks and runs at most one cycle.
+
+1. New commits on the configured `backlog/` branch are imported with the checks of `--import-backlog`.
+2. With an unchecked item under `Next` in the deployed `BACKLOG.md`, one cycle starts. Otherwise the step ends.
+   **Up to here only Git decides: without work there is no container and no Codex.**
+3. The usage is read right before the start. At or above the ceiling, or if it cannot be read, nothing starts.
+
+| Result | What happens next |
+|---|---|
+| success, no work | look again in 10 minutes |
+| usage limit, or unknown usage | no Codex before the reset (1 hour if unknown, at most 6), then read it again. Nothing to do for you. **New tasks are still imported meanwhile** |
+| a loop started by hand is using the project | try again in 10 minutes |
+| interrupted with a finished cleanup (normal reboot, `systemctl stop`) | the next step uses no Codex: it recovers a leftover branch and checks that workspace, remote and production agree, then goes on. Twice in a row stops it. **A failure that was already known (check, import) comes first and stops it. So does a deployment cut off before it succeeded** |
+| killed or power loss, result unknown | **stopped** |
+| any other failure (verification, deploy, needs a human, login) | **stopped**: nothing starts until `--resume` |
+
+#### Enable it
+
+**Anyone who can write to `backlog/` can direct the agent without a confirmation, and the result reaches production.**
+First list everything that needs a human (money, authentication, orders, CI, deployment) in `DENY` of the deploy
+config. With an empty `DENY` nothing starts.
+
+```sh
+# 1. Update .autoloop/ in the workspace to this version and deploy it with --reviewed
+# 2. Settings
+install -d -m 700 ~/.config/autoloop/auto
+install -m 600 host/config/auto.example.json ~/.config/autoloop/auto/myapp.json
+# 3. Units. Change ExecStart if the checkout is not ~/ai-autodeploy-loop
+install -m 644 host/systemd/autoloop@.service host/systemd/autoloop@.timer ~/.config/systemd/user/
+systemctl --user daemon-reload
+# 4. Try one step by hand, then enable the timer
+./auto.sh myapp
+systemctl --user enable --now autoloop@myapp.timer
+```
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `branch` | required | the one `backlog/` branch to import |
+| `max_runs` | 9 | cycles started within 5 hours (1 to 100) |
+| `max_usage` | 80 | do not start when any window has reached this percentage (1 to 100) |
+
+`max_runs` counts every run that sent something to Codex, also one that ran out of usage. A start refused before that is
+not counted.
+
+**Production can change while usage is awaited.** Importing tasks pushes and deploys `BACKLOG.md`, including the build or
+restart of your deploy command. Undeployed `BACKLOG.md` changes already on main go out at that time too. Undeployed changes
+to any other file stop it before a deployment. Use `--pause` to hold deployments as well.
+
+A cycle can still pass the ceiling while it runs, and purchased credits may then be used. Keep no balance if you do not
+want that.
+
+#### Look at it and stop it
+
+```sh
+./auto.sh myapp --status    # state, reason, next time, runs and the last usage read
+./auto.sh myapp --resume    # clear a stop after looking at its reason; the next step checks the workspace first
+./auto.sh --pause           # no new steps for any project (--unpause to go on)
+systemctl --user disable --now autoloop@myapp.timer
+journalctl --user-unit 'autoloop@myapp'
+```
+
+`--pause` lets a running cycle finish. To stop it now: `systemctl --user stop autoloop@myapp.service`. That waits up to
+6 minutes for cleanup and rollback. The records live in `~/.local/state/autoloop/` and never enter a container.
 
 ## Settings
 

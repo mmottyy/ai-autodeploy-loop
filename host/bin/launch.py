@@ -225,10 +225,14 @@ def arguments():
     parser.add_argument("--agent", choices=LOGIN)
     parser.add_argument("--project", metavar="NAME", help=f"use {PROJECTS}/NAME.json")
     parser.add_argument("--diagnose", action="store_true", help="inspect in a read-only container, no recovery or agent")
+    parser.add_argument("--recover", action="store_true",
+                        help="stop after the startup check and its branch recovery; start no agent")
     parser.add_argument("--check", action="store_true", help="check only; start no container")
     parser.add_argument("--list-projects", action="store_true", help="list projects and exit")
     parser.add_argument("--timeout", type=int, default=3600, help="overall seconds")
     parser.add_argument("--cycles", type=int)
+    parser.add_argument("--max-usage", type=int, metavar="PERCENT",
+                        help="Codex only: start a cycle only below this usage, and only when it can be read")
     parser.add_argument("--import-backlog", metavar="backlog/NAME",
                         help="import pending tasks, sync and exit without starting an agent")
     parser.add_argument("--sync-backlog", action="store_true",
@@ -237,11 +241,17 @@ def arguments():
     if args.diagnose and (args.check or args.list_projects or args.sync_backlog
                           or args.import_backlog is not None or args.cycles is not None):
         parser.error("--diagnose cannot be combined with another operation or --cycles")
+    if args.recover and (args.check or args.list_projects or args.diagnose or args.max_usage is not None
+                         or args.import_backlog is not None or args.cycles is not None):
+        parser.error("--recover can only be combined with --sync-backlog")
     if args.import_backlog is not None:
         if args.sync_backlog or args.cycles is not None or not re.fullmatch(
                 r"backlog/[A-Za-z0-9_./-]+", args.import_backlog):
             parser.error("expected --import-backlog backlog/NAME without --cycles or --sync-backlog")
         args.sync_backlog = True
+    if args.max_usage is not None and (args.agent != "codex" or not 1 <= args.max_usage <= 100 or args.check
+                                       or args.list_projects or args.diagnose or args.import_backlog is not None):
+        parser.error("--max-usage needs 1..100 and a normal start with --agent codex")
     if args.cycles is None:
         args.cycles = 1
     if args.sync_backlog and (not args.project or args.check or args.list_projects):
@@ -544,7 +554,7 @@ def lock(path, locks, mode):
     try:
         fcntl.flock(fd, mode | fcntl.LOCK_NB)
     except BlockingIOError:
-        raise Failure("workspace or agent profile in use") from None
+        raise Failure("workspace or agent profile in use", 73) from None
 
 
 # These snippets run only inside the disposable container. Keep the group ID
@@ -601,10 +611,16 @@ def private_log(work, state):
     return os.fdopen(fd, "w+b")
 
 
+def window_name(minutes, percent):
+    name = {300: "5h", 10080: "week"}.get(minutes, f"{minutes}min")
+    return f"{name} {percent}%"
+
+
 def show_events(log):
     # Command text and arbitrary verifier output stay private. Bound memory
     # even if a command writes an arbitrarily long line without a newline.
     log.seek(0)
+    started = False
     while True:
         line = log.readline(2048)
         if not line:
@@ -613,6 +629,22 @@ def show_events(log):
             while line and not line.endswith(b"\n"):
                 line = log.readline(2048)
             continue
+        usage = re.fullmatch(rb"codex cycle: usage((?: [0-9]{1,6}:[0-9]{1,3}){1,4})\n", line)
+        if usage:
+            print(f"autoloop: usage {'after the failed run' if started else 'before the cycle'}: " + ", ".join(
+                window_name(*map(int, part.split(b":"))) for part in usage[1].split()), flush=True)
+        if re.fullmatch(rb"\[autoloop [0-9: -]+\] cycle [0-9]+: [ -~]+\n", line):
+            started = False
+        result = re.fullmatch(rb"(?:codex|claude) cycle: result ([a-z-]{1,20})\n", line)
+        if result:
+            print(f"autoloop: cycle result: {result[1].decode()}", flush=True)
+        if re.fullmatch(rb"\[autoloop [0-9: -]+\] interrupted\n", line):
+            print("autoloop: the loop ended without a result", flush=True)
+        if line == b"codex cycle: agent started\n":
+            started = True
+            print("autoloop: agent started", flush=True)
+        if line == b"codex cycle: agent not started\n":
+            print("autoloop: agent not started", flush=True)
         if re.fullmatch(rb"\[autoloop [0-9: -]+\] (?:stopping: |archived startup request as |deploy ok: )[ -~]+\n", line):
             print(line.decode("ascii"), end="", flush=True)
 
@@ -730,7 +762,6 @@ def check(args):
 # Only render our own literals. The private log may contain arbitrary tool output.
 SYNC_REASONS = (
     "ambiguous import remote",
-    "invalid backlog changes",
     "changes outside Next are not allowed",
     "only unchecked task additions are allowed",
     "unsupported characters in backlog task",
@@ -776,11 +807,14 @@ SYNC_REASONS = (
     "gitleaks found a secret (or could not run). Nothing was pushed",
     "files outside the allowlist changed. Review, then deploy with --reviewed",
     "merge commits since the last deploy. Review, then deploy with --reviewed",
+    # Last: a more precise reason wins.
+    "invalid backlog changes",
+    "cannot update the workspace",
 )
 
 
 def sync_failure(log, service):
-    log.seek(max(0, log.tell() - 8192))
+    log.seek(max(0, log.seek(0, os.SEEK_END) - 8192))
     lines = set(log.read(8192).splitlines())
     for reason in SYNC_REASONS:
         message = "backlog sync stopped: " + reason
@@ -807,6 +841,40 @@ def stop_sync(proc):
         proc.wait()
     except ProcessLookupError:
         proc.wait()
+
+
+def run_sync(command, log, service, deadline, **options):
+    """Run the deploy helper to its end. Its result always comes before an interruption.
+
+    A signal is only noted here, so it cannot get between the end of the helper and the look at its result.
+    """
+    signals = []
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda number, _frame: signals.append(number))
+    timeout = False
+    with subprocess.Popen(command, stderr=log, start_new_session=True, **options) as proc:
+        while proc.poll() is None:
+            timeout = not signals and time.monotonic() >= deadline
+            if signals or timeout:
+                stop_sync(proc)
+                break
+            try:
+                proc.wait(timeout=0.2)
+            except subprocess.TimeoutExpired:
+                pass
+    if timeout:
+        raise subprocess.TimeoutExpired("sync", 0)
+    # Only the exit code counts: 143 means cut off, and nothing had failed. The log is no evidence, because
+    # it also holds the output of other commands. It only supplies the text of the reason.
+    cut_off = signals and proc.returncode == 143
+    if proc.returncode and not cut_off:
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(sig, signal.SIG_IGN)
+        raise Failure(sync_failure(log, service))
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, cancel)
+    if signals:
+        cancel(signals[0], None)
 
 
 def launch(args):
@@ -876,17 +944,9 @@ def launch(args):
                 command = ["sh", helper, service, action, work, image, level]
                 if importing:
                     command.append(args.import_backlog)
-                with subprocess.Popen(command, env=env,
-                                      stdin=subprocess.PIPE if importing else subprocess.DEVNULL,
-                                      stdout=None if importing else log, stderr=log,
-                                      start_new_session=True) as proc:
-                    try:
-                        code = proc.wait(timeout=max(0, deadline - time.monotonic()))
-                    except BaseException:
-                        stop_sync(proc)
-                        raise
-                if code:
-                    raise Failure(sync_failure(log, service))
+                run_sync(command, log, service, deadline, env=env,
+                         stdin=subprocess.PIPE if importing else subprocess.DEVNULL,
+                         stdout=None if importing else log)
             print("autoloop: backlog synced", flush=True)
             if importing:
                 return
@@ -924,12 +984,21 @@ def launch(args):
         docker("start", cid)
         execute = ("exec", "-w", "/workspace", "-e", f"MAX_CYCLES={args.cycles}",
                    "-e", "AUTOLOOP_CONFIG=.autoloop/config",
-                   "-e", "AUTOLOOP_AGENT=codex", cid)
+                   "-e", "AUTOLOOP_AGENT=codex",
+                   "-e", f"AUTOLOOP_MAX_USAGE={args.max_usage or ''}", cid)
         print("autoloop: checking workspace and isolation", flush=True)
         startup_check(docker, execute, args)
         if args.diagnose:
             print("Result: DIAGNOSTICS PASSED")
             return
+        if args.recover:
+            print("autoloop: workspace is ready; no agent was started", flush=True)
+            return
+        if args.max_usage is not None:
+            try:
+                docker(*execute, "grep", "-q", "AUTOLOOP_MAX_USAGE", ".autoloop/codex-cycle.sh")
+            except Failure:
+                raise Failure("update the loop scripts in .autoloop before using --max-usage") from None
         try:
             docker(*execute, "sh", "-ec", LOGIN[args.agent])
         except Failure as error:

@@ -880,7 +880,11 @@ for mode in interrupt timeout; do
   if [ "$mode" = interrupt ]; then kill -INT "$pid"; fi
   status=0
   wait "$pid" || status=$?
-  case "$mode:$status" in interrupt:130|timeout:124) ;; *) cat "$T/screen"; exit 1 ;; esac
+  case "$mode:$status" in interrupt:1|timeout:124) ;; *) cat "$T/screen"; exit 1 ;; esac
+  # Nobody knows whether a deployment that was cut off had failed before, so it counts as failed.
+  if [ "$mode" = interrupt ]; then
+    check "sync: interrupted deploy is a failure" grep -Fq "backlog sync stopped: deploy failed" "$T/screen"
+  fi
   check "sync: $mode shows rollback wait" grep -Fq "waiting up to 5 minutes" "$T/screen"
   check "sync: $mode rollback finished" test -f "$T/rolled-back"
   check "sync: $mode restored HEAD" test "$(git -C "$T/prod" rev-parse HEAD)" = "$old"

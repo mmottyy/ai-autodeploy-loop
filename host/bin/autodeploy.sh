@@ -270,6 +270,8 @@ write_result() {
 
 finish() {
   if [ "$MODE" = sync ]; then
+    trap '' TERM INT HUP
+    echo # the output before may lack its last newline
     log "backlog sync stopped: $2"
     exit 1
   fi
@@ -292,6 +294,54 @@ on_exit() {
   fi
   exit "$code"
 }
+
+# Sync only. The exit code alone tells the launcher what happened: 0 is done, 143 is "cut off, and nothing had
+# failed", anything else is a failure. Never derive this from the log: the output of any command may end up
+# in front of our lines. While $undecided exists, a command is running (or failed) whose result matters.
+undecided=
+
+# A deferred signal. The shell runs this right after the foreground command, before it looks at the result.
+# (Do not use $? here: in bash it can still hold an older status.)
+# shellcheck disable=SC2329 # invoked via trap
+on_sync_signal() {
+  if [ -n "$undecided" ] && [ -e "$undecided" ]; then
+    finish fail "$(cat "$undecided")"
+  fi
+  exit 143
+}
+
+# Run a command whose failure decides the outcome. The reason is on disk before the command starts and goes away
+# only after a good end, so that it also survives the death of this subshell.
+decided() ( # decided <reason> <command...>
+  reason=$1
+  shift
+  if [ "$MODE" = sync ]; then
+    trap : TERM INT HUP # wait for the command; it gets the signal itself
+    printf '%s\n' "$reason" >"$undecided" || exit 1
+  fi
+  exit_code=0
+  "$@" || exit_code=$?
+  case $1:$exit_code in
+    # Cut off by the signal: harmless, except for a deployment. That may have failed and been in its rollback.
+    deploy_production:129 | deploy_production:130 | deploy_production:143) ;;
+    *:0 | *:129 | *:130 | *:143) [ "$MODE" != sync ] || rm -f -- "$undecided" ;;
+  esac
+  exit "$exit_code"
+)
+
+scan_secrets() (
+  if [ -n "$GITLEAKS_CMD" ]; then
+    set -f # split on spaces only; no glob expansion
+    # shellcheck disable=SC2086 # split into command and arguments on purpose
+    exec $GITLEAKS_CMD "$BARE" "$SHA" 9>&-
+  fi
+  exec docker run --rm -v "$BARE:/repo:ro" "$GITLEAKS_IMAGE" git /repo --redact -v --log-opts="$SHA" 9>&-
+)
+
+deploy_production() (
+  # shellcheck disable=SC2086 # split into command and arguments on purpose
+  set -f && cd "$PROD" && exec $DEPLOY_CMD "$SHA" 9>&-
+)
 
 # Read the first line of request (do not block if it was replaced by a FIFO). Logs go to stderr (journald)
 read_request() {
@@ -341,7 +391,9 @@ list_urls() { # list_urls <rev> <output file>
 # Feed the pack to a separate offline container without the agent HOME.
 sync_workspace() (
   pack=$(mktemp "$STATE_DIR/pack.XXXXXXXX")
-  trap 'rm -f -- "$pack"' EXIT
+  # A failed update must not leave with 143 either: set -e would pass that on before the signal is handled.
+  trap 'rm -f -- "$pack"; [ ! -e "$undecided" ] || exit 1' EXIT
+  trap : TERM INT HUP # wait for the container; the caller handles the signal
   printf '%s\n' "$PREV..$SHA" | bgit pack-objects --revs --stdout >"$pack"
   set --
   if [ "$level" != none ]; then
@@ -361,6 +413,8 @@ sync_workspace() (
       --mount "type=bind,src=$REPO,dst=/workspace,bind-recursive=disabled" \
       --entrypoint /bin/sh "$image"
   fi
+  # Any other end than success leaves the workspace in a state that nobody knows, also after a signal.
+  echo "cannot update the workspace" >"$undecided"
   # shellcheck disable=SC2016 # positional arguments belong to the isolated shell
   "$@" -ec '
       stop() { echo "backlog sync stopped: $1" >&2; exit 1; }
@@ -389,6 +443,7 @@ sync_workspace() (
       git -c core.hooksPath=/dev/null merge --ff-only "$3" || stop "cannot fast-forward workspace"
       test "$(git rev-parse HEAD)" = "$3" || stop "workspace HEAD mismatch"
     ' sync "$BRANCH" "$PREV" "$SHA" "$SHARED" <"$pack" 9>&-
+  rm -f -- "$undecided"
 )
 
 main() {
@@ -408,11 +463,18 @@ main() {
         [ "$#" -eq 4 ] || usage
       fi
       MODE=sync
+      # Defer termination until the foreground command (deploy: with its rollback) has finished.
+      trap on_sync_signal TERM INT HUP
       workspace=$2
       image=$3
       level=$4
       ;;
     --dry-run) MODE=dry-run ;;
+    --config)
+      # For auto.sh: the settings exactly as this service uses them. Runs no check and changes nothing.
+      MODE=config
+      exec 6>&1 1>&2
+      ;;
     --reviewed)
       MODE=reviewed
       SHA=${2:-}
@@ -423,6 +485,10 @@ main() {
   esac
 
   load_config
+  if [ "$MODE" = config ]; then
+    printf '%s\0' "$PROD" "$BARE" "$DENY" "$BRANCH" "$REMOTE" >&6
+    exit 0
+  fi
   mkdir -p "$STATE_DIR"
   chmod 700 "$STATE_DIR"
   exec 9>"$STATE_DIR/lock"
@@ -436,9 +502,9 @@ main() {
   find "$STATE_DIR" -maxdepth 1 -name 'attempts-*' -mtime +30 -exec rm -f {} + 2>/dev/null || true
 
   if [ "$MODE" = sync ]; then
-    # Defer termination until the foreground deploy has finished rollback.
-    trap 'exit 143' TERM INT HUP
     marker=$STATE_DIR/sync-deploying
+    rm -f -- "$STATE_DIR/sync-undecided" # we hold the lock, so this is a leftover
+    undecided=$STATE_DIR/sync-undecided
     [ "$REPO" = "$workspace" ] || finish fail "workspace mismatch"
     changes=$(git -C "$PROD" status --porcelain)
     [ -z "$changes" ] || finish fail "dirty production checkout"
@@ -614,18 +680,8 @@ check_revision() {
   fi
 
   # 5. Secret scanning (all history up to the SHA)
-  gl_ok=0
-  if [ -n "$GITLEAKS_CMD" ]; then
-    set -f # split on spaces only; no glob expansion
-    # shellcheck disable=SC2086 # split into command and arguments on purpose
-    $GITLEAKS_CMD "$BARE" "$SHA" 9>&- || gl_ok=$?
-    set +f
-  else
-    docker run --rm -v "$BARE:/repo:ro" "$GITLEAKS_IMAGE" git /repo --redact -v --log-opts="$SHA" 9>&- || gl_ok=$?
-  fi
-  if [ "$gl_ok" -ne 0 ]; then
-    finish fail "gitleaks found a secret (or could not run). Nothing was pushed"
-  fi
+  no_scan="gitleaks found a secret (or could not run). Nothing was pushed"
+  decided "$no_scan" scan_secrets || finish fail "$no_scan"
 }
 
 process_revision() {
@@ -686,11 +742,9 @@ process_revision() {
   # 7. Deploy (contract: DEPLOY_CMD <SHA> in PROD exits 0 on success and rolls back by itself on failure)
   # DEPLOY_CMD comes from the host-only config. It is split on spaces on purpose (fixed arguments are fine);
   # set -f stops glob expansion against file names in PROD, and shell syntax in it is never interpreted.
-  # shellcheck disable=SC2086 # split into command and arguments on purpose
-  if ! (set -f && cd "$PROD" && exec $DEPLOY_CMD "$SHA") 9>&-; then
-    if [ "$MODE" = sync ]; then
-      finish fail "deploy failed; check the private sync log"
-    fi
+  no_deploy="deploy failed; check the private sync log"
+  if ! decided "$no_deploy" deploy_production; then
+    [ "$MODE" != sync ] || finish fail "$no_deploy"
     finish fail "deploy failed (the deploy command should have rolled back). Check journald"
   fi
 
@@ -721,6 +775,7 @@ verify_lock() {
 }
 
 cleanup_import() {
+  trap '' TERM INT HUP # the exit code is decided; a signal must neither change it nor cut this short
   if [ -s "$scratch/cid" ]; then
     if local_docker rm -f "$(cat "$scratch/cid")" >/dev/null 2>&1; then
       wait "$holder" || :
@@ -790,7 +845,8 @@ import_backlog() {
     "+refs/heads/$IMPORT_BRANCH:$candidate_ref" || finish fail "cannot fetch backlog candidate"
   candidate=$(bgit rev-parse --verify "$candidate_ref^{commit}")
   check_space
-  SHA=$(python3 -I "$(dirname "$0")/backlog.py" "$BARE" "$base_tip" "$candidate" "$scratch/report")
+  SHA=$(decided "invalid backlog changes" python3 -I "$(dirname "$0")/backlog.py" \
+    "$BARE" "$base_tip" "$candidate" "$scratch/report")
   is_sha "$SHA" || finish fail "invalid backlog changes"
   if [ "$SHA" != "$base_tip" ]; then
     PREV=$base_tip
@@ -800,9 +856,11 @@ import_backlog() {
   remote_tip "$IMPORT_BRANCH" "$candidate"
   remote_tip "$BRANCH" "$base_tip"
   verify_lock
+  # The tip that was really checked. The caller must not guess it from an earlier look at the remote.
+  printf 'tip=%s\n' "$candidate" >&6
   cat "$scratch/report" >&6
   if [ "$SHA" != "$base_tip" ]; then
-    bgit -c "remote.$REMOTE.mirror=false" -c push.followTags=false push --recurse-submodules=no --quiet "$REMOTE" "$SHA:refs/heads/$BRANCH" ||
+    decided "backlog push failed" bgit -c "remote.$REMOTE.mirror=false" -c push.followTags=false push --recurse-submodules=no --quiet "$REMOTE" "$SHA:refs/heads/$BRANCH" ||
       finish fail "backlog push failed"
     published=$SHA
     process_revision "$published"

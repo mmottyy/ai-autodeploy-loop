@@ -89,16 +89,23 @@ codex_cli() {
   if [ "$subcommand" = exec ]; then
     python3 -I .autoloop/codex-supervise.py "${AUTOLOOP_CODEX_TIMEOUT:-900}" "$@"
   elif [ "$subcommand" = app-server ]; then
-    python3 -I .autoloop/codex-supervise.py 30 python3 -I .autoloop/codex-usage.py "$@"
+    python3 -I .autoloop/codex-supervise.py 30 python3 -I .autoloop/codex-usage.py "${CODEX_USAGE_CEILING:-}" "$@"
   else
     "$@" 9>&-
   fi
 }
 
 # Prints "allowed", "limited", "limited <UTC time>" or "unknown". Reading must not change a watched file, so the
-# bundled skills (written to CODEX_HOME/skills by default) stay off here.
+# bundled skills (written to CODEX_HOME/skills by default) stay off here. $1: optional highest usage in percent.
+# The percentages go to stderr (the private log), where the launcher picks up exactly this line.
 codex_usage() {
-  usage=$(codex_cli app-server -c skills.bundled.enabled=false 2>/dev/null) || usage=unknown
+  usage=$(CODEX_USAGE_CEILING=${1:-} codex_cli app-server -c skills.bundled.enabled=false 2>/dev/null) || usage=unknown
+  windows=$(printf '%s\n' "$usage" | sed -n 2p)
+  usage=$(printf '%s\n' "$usage" | sed -n 1p)
+  case $windows in
+    "" | *[!0123456789:\ ]*) ;;
+    *) printf '%s\n' "codex cycle: usage $windows" >&2 ;;
+  esac
   case $usage in
     allowed | limited) printf '%s\n' "$usage" ;;
     "limited "*)
@@ -242,7 +249,13 @@ codex_publish_request() (
   printf '%s\n' "$1" >"$request_tmp" && ln -T -- "$request_tmp" .deploy/request
 )
 
+# Say the result before saving work or writing the report, so that a signal in between cannot hide it.
+announce() {
+  printf '%s\n' "codex cycle: result $1" >&2
+}
+
 fail() {
+  announce error
   printf '%s\n' "codex cycle: $1" >&2
   exit 1
 }
@@ -257,6 +270,7 @@ scan_staged() {
 }
 
 report() {
+  announce "$1"
   [ -d .deploy ] && [ ! -L .deploy ] || fail "invalid report directory"
   report_tmp=$(mktemp .deploy/.cycle.XXXXXX)
   jq -n --arg status "$1" --arg sha "${2:-}" --arg item "$item" --arg summary "${3:-}" \
@@ -297,6 +311,7 @@ workspace_restored() {
 }
 
 stop_on_feature() {
+  announce "$1"
   check_policy
   preserve_work "$1"
   # "Try again later" is only true when the work is saved and the workspace is ready again.
@@ -306,10 +321,10 @@ stop_on_feature() {
   report "$1" "" "$2"
 }
 
-# Succeeds only when Codex itself says that the included usage is used up.
+# Succeeds only when Codex itself says that the included usage is used up, or has reached $1 percent.
 usage_limited() {
   [ "$(autoloop_agent)" = codex ] || return 1
-  usage=$(codex_usage)
+  usage=$(codex_usage "${1:-}")
   resets_at=
   case $usage in
     limited) ;;
@@ -390,9 +405,17 @@ codex_main() {
     fi
   fi
   # Before the first prompt: no branch and no model call without included usage.
-  if usage_limited; then
+  max_usage=${AUTOLOOP_MAX_USAGE:-}
+  if usage_limited "$max_usage"; then
     check_policy
+    echo "codex cycle: agent not started" >&2
     report usage-limited "" "Codex usage limit reached; nothing was started"
+  fi
+  if [ -n "$max_usage" ] && [ "$usage" = unknown ]; then
+    # An unattended start needs a known state. A start by hand goes on.
+    check_policy
+    echo "codex cycle: agent not started" >&2
+    report usage-limited "" "Could not read the Codex usage state; nothing was started"
   fi
   check_policy
   feature="feat/autocycle-$(date -u +%Y%m%d-%H%M%S)-$$"
@@ -403,6 +426,8 @@ codex_main() {
     printf '\nSelected BACKLOG.md entry (line %s)\n%s\n' "$selection" "$item"
   } >"$scratch/prompt"
   check_policy
+  # From here on usage may be spent, whatever the result is.
+  printf '%s\n' "$agent cycle: agent started" >&2
   agent_status=0
   if [ "$agent" = claude ]; then
     claude_exec "$scratch/prompt" "$scratch/response.json" >/dev/null 2>&1 || agent_status=$?

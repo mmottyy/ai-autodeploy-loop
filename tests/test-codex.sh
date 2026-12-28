@@ -69,6 +69,8 @@ case $operation in
     read -r request
     case $request in *'"account/rateLimits/read"'*) ;; *) exit 2 ;; esac
     allowed=true used=20
+    # Only an unattended start sets a ceiling. It must not reach the check after a failed run.
+    if [ "$MODE" = capped-fail ]; then used=70; [ ! -e "$CASE/calls" ] || used=85; fi
     case $MODE in
       limited-*) allowed=false used=100 ;;
       quota*) if [ -e "$CASE/calls" ]; then allowed=false used=100; fi ;;
@@ -84,7 +86,7 @@ case $operation in
     reset=$(($(date +%s) + 3600))
     if [ "$MODE" = limited-badtime ]; then reset=99999999999; fi
     echo "$reset" >"$CASE/reset"
-    printf '{"id":2,"result":{"accountId":"fixture-secret","ordinaryUsageAllowed":%s,"rateLimits":{"primary":{"usedPercent":%s,"resetsAt":%s},"secondary":null}}}\n' "$allowed" "$used" "$reset"
+    printf '{"id":2,"result":{"accountId":"fixture-secret","ordinaryUsageAllowed":%s,"rateLimits":{"primary":{"usedPercent":%s,"windowDurationMins":300,"resetsAt":%s},"secondary":null}}}\n' "$allowed" "$used" "$reset"
     # A real server stays up until its client leaves.
     cat >/dev/null
     exit 0 ;;
@@ -118,12 +120,16 @@ fi
 case $(git branch --show-current) in feat/*) ;; *) exit 2 ;; esac
 echo call >>"$CASE/calls"
 case $MODE in
+  interrupt | interrupt-policy)
+    if [ "$MODE" = interrupt-policy ]; then echo changed >>"$CODEX_HOME/config.toml"; fi
+    touch "$CASE/ready"
+    exec sleep 20 ;;
   hold)
     while [ ! -f "$CASE/release-agent" ]; do sleep 0.05; done ;;
   agent-timeout)
     setsid sh -c 'trap "" TERM; echo "$$" >"$CASE/tool.pid"; exec sleep 20' &
     wait ;;
-  exit) echo fixture-secret; exit 3 ;;
+  exit | capped-fail) echo fixture-secret; exit 3 ;;
   quota*)
     echo partial >>app.txt
     if [ "$MODE" = quota-staged ]; then git add app.txt; fi
@@ -455,10 +461,35 @@ for mode in limited-known limited-badtime; do
   [ "$(git branch --format='%(refname:short)')" = main ] && [ -z "$(git status --porcelain)" ]
 done
 
+# A ceiling for unattended starts: at 20% used, 20 refuses and 21 starts. An unknown state refuses too.
+for mode in capped-at usage-null; do
+  setup "$mode"
+  export AUTOLOOP_MAX_USAGE=20
+  run
+  if [ "$mode" = capped-at ]; then
+    check_stop 'the agent usage limit is reached (resets at ' 75
+    grep -qx 'codex cycle: usage 300:20' "$CASE/log"
+    grep -qx 'codex cycle: agent not started' "$CASE/log"
+  else
+    check_stop 'the agent usage limit is reached (reset time unknown)' 75
+  fi
+  [ ! -e "$CASE/calls" ] && [ "$(git branch --format='%(refname:short)')" = main ]
+done
+setup capped-below
+export AUTOLOOP_MAX_USAGE=21
+run
+check_no_result
+setup capped-fail
+export AUTOLOOP_MAX_USAGE=80
+run
+check_stop 'the cycle reported an error'
+unset AUTOLOOP_MAX_USAGE
+
 # The usage runs out in the middle of a cycle.
 setup quota
 run
 check_stop 'the agent usage limit is reached (resets at ' 75
+grep -qx 'codex cycle: agent started' "$CASE/log" && ! grep -q 'agent not started' "$CASE/log"
 [ "$(wc -l <"$CASE/calls")" -eq 1 ] && [ "$(git rev-parse HEAD)" = "$original" ]
 [ "$(git branch --show-current)" = main ] && [ -z "$(git status --porcelain)" ]
 [ "$(git log -1 --format=%s "$(git branch --list 'feat/*' --format='%(refname:short)')")" = 'wip: usage-limited: First task' ]
@@ -476,6 +507,7 @@ case " \$* " in *" switch main "*) exit 1 ;; esac
 exec "$real_git" "\$@"
 EOF
     chmod +x "$CASE/bin/git"
+    # shellcheck disable=SC2030 # local on purpose
     (PATH="$CASE/bin:$PATH"; run; echo "$code" >"$CASE/code")
     code=$(cat "$CASE/code")
   else
@@ -500,6 +532,50 @@ for mode in usage-null usage-error usage-bad usage-exit usage-hang; do
     [ ! -e "/proc/$(cat "$CASE/tool.pid")" ]
   fi
 done
+
+# A signal in the middle: no result, unless a watched file changed. The next start would accept the new hashes.
+for mode in interrupt interrupt-policy; do
+  setup "$mode"
+  code=0
+  MAX_CYCLES=1 setsid sh "$ROOT/container/autoloop.sh" >"$CASE/log" 2>&1 &
+  loop=$!
+  for _ in $(seq 200); do [ ! -e "$CASE/ready" ] || break; sleep 0.05; done
+  kill -TERM "-$loop"
+  wait "$loop" || code=$?
+  if [ "$mode" = interrupt ]; then
+    [ "$code" -eq 130 ] && grep -qE '^\[autoloop [0-9: -]+\] interrupted$' "$CASE/log"
+    if grep -qE 'stopping: |cycle: result ' "$CASE/log"; then exit 1; fi
+    echo "ok - $mode"
+  else
+    check_stop 'interrupted, and a watched file' 130
+  fi
+done
+
+# The host reads whole lines. The output of a verifier must not hide the reason, nor a late signal replace it.
+setup partial-output
+cat >>.autoloop/config <<'EOF'
+AUTOLOOP_VERIFY_CMD='printf 50; exit 1'
+EOF
+# This rm stands for the cleanup on exit: the signal arrives after the loop has said why it stops.
+mkdir -p "$CASE/bin"
+cat >"$CASE/bin/rm" <<EOF
+#!/bin/sh
+case "\$*" in "-rf -- /tmp/autoloop-codex."*) kill -TERM "\$PPID"; sleep 0.2 ;; esac
+exec $(command -v rm) "\$@"
+EOF
+chmod +x "$CASE/bin/rm"
+git commit -qam 'partial output'
+run_with_stub() (
+  # shellcheck disable=SC2030,SC2031 # local on purpose
+  export PATH="$CASE/bin:$PATH"
+  run
+  exit "$code"
+)
+code=0
+run_with_stub || code=$?
+check_stop 'verification failed before the first cycle'
+grep -qE '^\[autoloop [0-9: -]+\] stopping: verification failed' "$CASE/log"
+if grep -qE '\] interrupted$' "$CASE/log"; then exit 1; fi
 
 setup usage-skills
 run
@@ -542,6 +618,7 @@ for mode in test-failed verify-fails post-merge-fail; do
   if [ "$mode" = verify-fails ]; then
     feature=$(git branch --list 'feat/*' --format='%(refname:short)')
     [ "$(git log -1 --format=%s "$feature")" = 'wip: test-failed: First task' ]
+    grep -qx 'codex cycle: result test-failed' "$CASE/log"
   fi
 done
 

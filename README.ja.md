@@ -50,6 +50,7 @@ Claude Code も Codex と同じラッパーで動かせる。Git・`BACKLOG.md`�
 
 - ループ: 起動したターミナルで `Ctrl+C`。`run.sh` ならホスト側（コンテナも片付ける）、`autoloop.sh` ならコンテナの中。
   失敗・`needs-human`・回数の上限でも自分で止まる。すでに書かれた request は、ホストがそのまま処理する。
+- 自動起動（有効にした場合）: `./auto.sh --pause`。[詳しい止め方](#状態の確認と停止)
 - ホスト（そのプロジェクトのデプロイをすべて止める。書かれた request も処理しない）:
   ```
   systemctl --user disable --now autodeploy@myapp.path autodeploy@myapp.timer
@@ -132,6 +133,7 @@ request はループが自分で検証を通してから書く。
 | `host/systemd/autodeploy@.path` `.service` `.timer` | テンプレートのユニット（インスタンス名がプロジェクト名）。timer は、path が拾い損ねたときの見直し |
 | `host/config/example.conf` | `~/.config/autodeploy/<名前>.conf` の例。全項目に説明付き |
 | `run.sh`、`host/bin/launch.py` | ホスト側の起動コマンド。隔離した新しいコンテナでループを動かす |
+| `auto.sh`、`host/bin/auto.py`、`host/systemd/autoloop@.*`、`host/config/auto.example.json` | 任意。10分ごとにタスクを探し、最大1サイクルを始める |
 | `host/config/project.example.json` | `run.sh --project` 用の `~/.config/autoloop/projects/<名前>.json` の例 |
 | `container/autoloop.sh` | 開発コンテナのループ |
 | `container/config.example` `verify.sh.example` | `.autoloop/config` と `.autoloop/verify.sh` の例 |
@@ -402,6 +404,71 @@ workspace が `<プロジェクト>` か `<プロジェクト>-<エージェン�
 プロジェクトを増やすときは、最初と同じように専用の workspace・state・イメージ・配布サービスを用意し、ファイルを1つ足す。
 SELinux 環境では、新しい workspace と state を1つの準備用コンテナに同時に `:Z` でマウントする。別のプロジェクトの
 ディレクトリを同じコンテナにマウントしない（同じカテゴリが付いてしまう）。イメージを作り直したら `image` も更新する。
+
+### 自動で起動する: `auto.sh`
+
+タスクの追加を検知して、開発ループを自動で起動する。**既定は無効**で、プロジェクトごとの設定ファイルがあるときだけ動く。Codex 専用。
+
+systemd の timer が10分ごとに `./auto.sh NAME` を呼ぶ。1回に行うのは、タスクの取り込みと、最大1件の開発・配布。
+
+1. 設定した `backlog/` ブランチに新しいコミットがあれば、`--import-backlog` と同じ検査をして取り込む。
+2. 配布済みの `BACKLOG.md` の `Next` に未完了の項目があれば、1サイクルを始める。なければ終わる。
+   **ここまでは Git だけで判断する。仕事がなければ、コンテナも Codex も使わない。**
+3. 始める直前に残量を読む。使用率が上限以上か、読めなければ始めない。
+
+| 結果 | 次の動き |
+|---|---|
+| 成功、仕事なし | 10分後にまた見る |
+| 利用枠の不足、残量が不明 | リセット時刻まで Codex を起動しない（不明なら1時間、最長6時間）。その後に読み直す。操作は不要。**待つ間もタスクの取り込みは続ける** |
+| 手動のループなどが使用中 | 10分後にまた試す |
+| 通常の再起動や `systemctl stop` で、後片付けまで終えて中断した | 次の回は Codex を使わず、残ったブランチの復旧と、作業領域・リモート・本番の一致だけを確かめる。合えば続ける。2回続いたら停止。**中断の前に失敗（検査、取り込みなど）が決まっていれば、失敗を優先して停止。配布が成功する前に中断したときも停止** |
+| 強制終了や電源断で、結果が分からない | **停止** |
+| それ以外の失敗（検証、配布、要判断、ログイン切れなど） | **停止**。`--resume` するまで何も始めない |
+
+#### 有効にする
+
+**`backlog/` に書ける人は、確認なしで AI に作業を指示でき、その結果が本番に配布される。** 先に、人の承認が要る領域
+（資金、認証、発注、CI、配布など）を配布設定の `DENY` に入れる。`DENY` が空なら起動しない。
+
+```sh
+# 1. 作業領域の .autoloop/ を新しい版に更新し、--reviewed で配布しておく
+# 2. 設定を置く
+install -d -m 700 ~/.config/autoloop/auto
+install -m 600 host/config/auto.example.json ~/.config/autoloop/auto/myapp.json
+# 3. ユニットを置く。チェックアウトが ~/ai-autodeploy-loop でなければ ExecStart を直す
+install -m 644 host/systemd/autoloop@.service host/systemd/autoloop@.timer ~/.config/systemd/user/
+systemctl --user daemon-reload
+# 4. 1回だけ手で動かして確かめてから、有効にする
+./auto.sh myapp
+systemctl --user enable --now autoloop@myapp.timer
+```
+
+| 設定 | 既定 | 意味 |
+|---|---|---|
+| `branch` | 必須 | 取り込む `backlog/` ブランチ1本 |
+| `max_runs` | 9 | 直近5時間に始める件数の上限（1〜100） |
+| `max_usage` | 80 | この使用率（%）に達した枠が1つでもあれば始めない（1〜100） |
+
+`max_runs` は、Codex に依頼した回をすべて数える。途中で枠が切れた回も含む。依頼する前に止まった回は数えない。
+
+**枠を待つ間も、本番は変わることがある。** タスクの取り込みには `BACKLOG.md` の push と配布が含まれ、サイトのビルドや再起動も行われる。
+前に main へ入れた未配布の `BACKLOG.md` の変更も、このとき配布される。ほかのファイルの未配布の変更があれば、配布せずに停止する。
+配布も止めたいときは `--pause` を使う。
+
+途中で使用率が上限を超えることはあり、購入済みのクレジットが使われる可能性も残る。使いたくなければ残高を持たない。
+
+#### 状態の確認と停止
+
+```sh
+./auto.sh myapp --status    # 状態、停止理由、次の時刻、件数、最後に読んだ使用率
+./auto.sh myapp --resume    # 停止の理由を確かめてから解除する。次の回は、先に作業領域を確かめる
+./auto.sh --pause           # 全プロジェクトの次の起動を止める（--unpause で戻す）
+systemctl --user disable --now autoloop@myapp.timer
+journalctl --user-unit 'autoloop@myapp'
+```
+
+`--pause` は実行中の1件を止めない。すぐ止めるには `systemctl --user stop autoloop@myapp.service`。後片付けとロールバックを
+最長6分待つ。記録は `~/.local/state/autoloop/` にあり、コンテナには渡さない。
 
 ## 設定項目
 
