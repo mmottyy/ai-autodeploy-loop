@@ -554,6 +554,8 @@ The config file and `autoloop.sh` itself are always watched, whatever the lists 
 
 ## Development
 
+Rules for agents working on this repository, including merging: [AGENTS.md](AGENTS.md) (Japanese).
+
 ```
 make test     # or ./scripts/test.sh
 make lint     # shellcheck on every *.sh (CI runs both on every push and pull request)

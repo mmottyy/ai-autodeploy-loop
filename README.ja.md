@@ -522,6 +522,8 @@ journalctl --user-unit 'autoloop@myapp'
 
 ## 開発
 
+エージェントに開発を任せるときのルールは [AGENTS.md](AGENTS.md)（日本語）。
+
 ```
 make test     # または ./scripts/test.sh
 make lint     # すべての *.sh に shellcheck(CI では push と PR のたびに両方を実行する)
