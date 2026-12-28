@@ -93,6 +93,9 @@ elif cmd in ("check", "login", "loop", "term"):
     os.chdir(work)
     os.environ["HOME"] = home
     args = [a.replace("/workspace", work).replace("/var/run/docker.sock", work + "/docker.sock") for a in args]
+    if case == "no-git" and cmd == "check":
+        args[0] = sys.executable
+        os.environ["PATH"] = home
     os.execvp(args[0], args)
 elif case == cmd:
     sys.exit(42)
@@ -648,9 +651,7 @@ echo cycle >> "$HOME/completed"
         self.assertFalse(self.log.exists())
 
     def test_missing_git(self):
-        script = self.base / "git"
-        script.write_text("#!/missing-interpreter\n")
-        script.chmod(0o755)
+        self.env["CASE"] = "no-git"
         self.assertIn("cannot inspect", self.expect(1))
         self.assertIn("Git: FAIL", self.diagnose(1))
 
