@@ -175,6 +175,31 @@ class Labels(unittest.TestCase):
                                    "rateLimitsByLimitId": buckets}, 1000), "limited 1500")
         for bad in (None, [], "allowed", {}, {"ordinaryUsageAllowed": "true"}, {"rateLimits": []}):
             self.assertEqual(classify(bad, 1000), "unknown")
+            self.assertEqual(classify(bad, 1000, 80), "unknown")
+
+        # A ceiling only ever adds refusals, and it needs every percentage.
+        def capped(*windows, allowed=True, maximum=80):
+            return classify({"ordinaryUsageAllowed": allowed, "rateLimits": dict(zip(("primary", "secondary"), windows))},
+                            1000, maximum)
+        low, high = {"usedPercent": 79, "resetsAt": 1200}, {"usedPercent": 80, "resetsAt": 1600}
+        self.assertEqual(capped(low, low), "allowed")
+        self.assertEqual(capped(low, high), "limited 1600")
+        self.assertEqual(capped(high, week), "limited 9000")
+        self.assertEqual(capped({"usedPercent": 90}), "limited")
+        self.assertEqual(capped(), "unknown")
+        self.assertEqual(capped(low, {"usedPercent": "5"}), "unknown")
+        self.assertEqual(capped(low, allowed=None), "unknown")
+        self.assertEqual(capped(high, allowed=False), "limited")
+        self.assertEqual(capped(full, allowed=False), "limited 1500")
+
+    def test_usage_line(self):
+        show = runpy.run_path(str(ROOT / "host/bin/launch.py"))["show_events"]
+        with tempfile.TemporaryFile() as log, patch("builtins.print") as shown:
+            log.write(b"codex cycle: usage 300:20 10080:3 60:7\ncodex cycle: usage 300:20 secret-marker\n"
+                      b"codex cycle: usage \nx codex cycle: usage 1:2\n")
+            show(log)
+        self.assertEqual([c.args[0] for c in shown.call_args_list],
+                         ["autoloop: usage before the cycle: 5h 20%, week 3%, 60min 7%"])
 
     def test_usage_limit(self):
         message = runpy.run_path(str(ROOT / "host/bin/launch.py"))["usage_limit"]
@@ -406,7 +431,7 @@ class Launch(Fixture):
         fd = os.open(self.control.parent, os.O_DIRECTORY)
         self.addCleanup(os.close, fd)
         fcntl.flock(fd, fcntl.LOCK_EX)
-        self.expect(1)
+        self.expect(73)
         self.assertFalse(self.log.exists())
 
     def test_invalid_state(self):
@@ -481,6 +506,26 @@ class Launch(Fixture):
         self.env["RESULT"] = "17"
         self.expect(17)
         self.assertTrue(self.log.read_text().endswith("loop\nstop\nrm\n"))
+
+    def test_max_usage(self):
+        def start(*options):
+            done = subprocess.run([ROOT / "run.sh", "--timeout", "8", "--cycles", "3", *options], env=self.env,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=12)
+            return done.returncode, done.stdout
+        code, output = start("--agent", "codex", "--max-usage", "80")
+        self.assertEqual(code, 1, output)
+        self.assertIn("update the loop scripts", output)
+        self.assertNotIn("loop", self.log.read_text())
+        shutil.copy(ROOT / "container/codex-usage.py", self.control)
+        text = (self.control / "autoloop.sh").read_text()
+        (self.control / "autoloop.sh").write_text('echo "$AUTOLOOP_MAX_USAGE" >"$HOME/max"\n' + text)
+        self.assertEqual(start("--agent", "codex", "--max-usage", "80")[0], 0)
+        self.assertEqual((self.home / "max").read_text(), "80\n")
+        self.assertEqual(start("--agent", "codex")[0], 0)
+        self.assertEqual((self.home / "max").read_text(), "\n")
+        for bad in (("--max-usage", "0"), ("--max-usage", "101"), ("--max-usage", "80", "--agent", "claude"),
+                    ("--max-usage", "80", "--check")):
+            self.assertEqual(start("--agent", "codex", *bad)[0], 2)
 
     def test_usage_limit_exit(self):
         self.env["RESULT"] = "75"
@@ -728,10 +773,10 @@ class Projects(Fixture):
     def start(self, project, agent="codex"):
         return self.cli("--project", project, "--agent", agent, "--cycles", "3", "--timeout", "20")
 
-    def refuse(self, message, project="myapp", agent="codex"):
+    def refuse(self, message, project="myapp", agent="codex", status=1):
         """Both a launch and --check stop, and no container is created."""
         code, output = self.start(project, agent)
-        self.assertEqual(code, 1, output)
+        self.assertEqual(code, status, output)
         self.assertIn(message, output)
         code, output = self.cli("--project", project, "--agent", agent, "--check")
         self.assertEqual(code, 1, output)
@@ -989,7 +1034,7 @@ class Projects(Fixture):
         for key in ("workspace", "state"):
             fd = os.open(self.config["myapp"]["codex"][key], os.O_DIRECTORY)
             fcntl.flock(fd, fcntl.LOCK_EX)
-            self.refuse("in use")
+            self.refuse("in use", status=73)
             os.close(fd)
 
     def test_list(self):

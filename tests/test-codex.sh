@@ -69,6 +69,8 @@ case $operation in
     read -r request
     case $request in *'"account/rateLimits/read"'*) ;; *) exit 2 ;; esac
     allowed=true used=20
+    # Only an unattended start sets a ceiling. It must not reach the check after a failed run.
+    if [ "$MODE" = capped-fail ]; then used=70; [ ! -e "$CASE/calls" ] || used=85; fi
     case $MODE in
       limited-*) allowed=false used=100 ;;
       quota*) if [ -e "$CASE/calls" ]; then allowed=false used=100; fi ;;
@@ -84,7 +86,7 @@ case $operation in
     reset=$(($(date +%s) + 3600))
     if [ "$MODE" = limited-badtime ]; then reset=99999999999; fi
     echo "$reset" >"$CASE/reset"
-    printf '{"id":2,"result":{"accountId":"fixture-secret","ordinaryUsageAllowed":%s,"rateLimits":{"primary":{"usedPercent":%s,"resetsAt":%s},"secondary":null}}}\n' "$allowed" "$used" "$reset"
+    printf '{"id":2,"result":{"accountId":"fixture-secret","ordinaryUsageAllowed":%s,"rateLimits":{"primary":{"usedPercent":%s,"windowDurationMins":300,"resetsAt":%s},"secondary":null}}}\n' "$allowed" "$used" "$reset"
     # A real server stays up until its client leaves.
     cat >/dev/null
     exit 0 ;;
@@ -123,7 +125,7 @@ case $MODE in
   agent-timeout)
     setsid sh -c 'trap "" TERM; echo "$$" >"$CASE/tool.pid"; exec sleep 20' &
     wait ;;
-  exit) echo fixture-secret; exit 3 ;;
+  exit | capped-fail) echo fixture-secret; exit 3 ;;
   quota*)
     echo partial >>app.txt
     if [ "$MODE" = quota-staged ]; then git add app.txt; fi
@@ -454,6 +456,29 @@ for mode in limited-known limited-badtime; do
   [ ! -e "$CASE/calls" ] && [ "$(git rev-parse HEAD)" = "$original" ]
   [ "$(git branch --format='%(refname:short)')" = main ] && [ -z "$(git status --porcelain)" ]
 done
+
+# A ceiling for unattended starts: at 20% used, 20 refuses and 21 starts. An unknown state refuses too.
+for mode in capped-at usage-null; do
+  setup "$mode"
+  export AUTOLOOP_MAX_USAGE=20
+  run
+  if [ "$mode" = capped-at ]; then
+    check_stop 'the agent usage limit is reached (resets at ' 75
+    grep -qx 'codex cycle: usage 300:20' "$CASE/log"
+  else
+    check_stop 'the agent usage limit is reached (reset time unknown)' 75
+  fi
+  [ ! -e "$CASE/calls" ] && [ "$(git branch --format='%(refname:short)')" = main ]
+done
+setup capped-below
+export AUTOLOOP_MAX_USAGE=21
+run
+check_no_result
+setup capped-fail
+export AUTOLOOP_MAX_USAGE=80
+run
+check_stop 'the cycle reported an error'
+unset AUTOLOOP_MAX_USAGE
 
 # The usage runs out in the middle of a cycle.
 setup quota

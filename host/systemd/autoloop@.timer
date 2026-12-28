@@ -1,0 +1,12 @@
+# ~/.config/systemd/user/autoloop@.timer (template unit; the instance name is the project name)
+# Not enabled by default: systemctl --user enable --now autoloop@<name>.timer
+[Unit]
+Description=autoloop (%i): look for work every 10 minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitInactiveSec=10min
+Unit=autoloop@%i.service
+
+[Install]
+WantedBy=timers.target

@@ -229,6 +229,8 @@ def arguments():
     parser.add_argument("--list-projects", action="store_true", help="list projects and exit")
     parser.add_argument("--timeout", type=int, default=3600, help="overall seconds")
     parser.add_argument("--cycles", type=int)
+    parser.add_argument("--max-usage", type=int, metavar="PERCENT",
+                        help="Codex only: start a cycle only below this usage, and only when it can be read")
     parser.add_argument("--import-backlog", metavar="backlog/NAME",
                         help="import pending tasks, sync and exit without starting an agent")
     parser.add_argument("--sync-backlog", action="store_true",
@@ -242,6 +244,9 @@ def arguments():
                 r"backlog/[A-Za-z0-9_./-]+", args.import_backlog):
             parser.error("expected --import-backlog backlog/NAME without --cycles or --sync-backlog")
         args.sync_backlog = True
+    if args.max_usage is not None and (args.agent != "codex" or not 1 <= args.max_usage <= 100 or args.check
+                                       or args.list_projects or args.diagnose or args.import_backlog is not None):
+        parser.error("--max-usage needs 1..100 and a normal start with --agent codex")
     if args.cycles is None:
         args.cycles = 1
     if args.sync_backlog and (not args.project or args.check or args.list_projects):
@@ -544,7 +549,7 @@ def lock(path, locks, mode):
     try:
         fcntl.flock(fd, mode | fcntl.LOCK_NB)
     except BlockingIOError:
-        raise Failure("workspace or agent profile in use") from None
+        raise Failure("workspace or agent profile in use", 73) from None
 
 
 # These snippets run only inside the disposable container. Keep the group ID
@@ -601,6 +606,11 @@ def private_log(work, state):
     return os.fdopen(fd, "w+b")
 
 
+def window_name(minutes, percent):
+    name = {300: "5h", 10080: "week"}.get(minutes, f"{minutes}min")
+    return f"{name} {percent}%"
+
+
 def show_events(log):
     # Command text and arbitrary verifier output stay private. Bound memory
     # even if a command writes an arbitrarily long line without a newline.
@@ -613,6 +623,10 @@ def show_events(log):
             while line and not line.endswith(b"\n"):
                 line = log.readline(2048)
             continue
+        usage = re.fullmatch(rb"codex cycle: usage((?: [0-9]{1,6}:[0-9]{1,3}){1,4})\n", line)
+        if usage:
+            print("autoloop: usage before the cycle: " + ", ".join(
+                window_name(*map(int, part.split(b":"))) for part in usage[1].split()), flush=True)
         if re.fullmatch(rb"\[autoloop [0-9: -]+\] (?:stopping: |archived startup request as |deploy ok: )[ -~]+\n", line):
             print(line.decode("ascii"), end="", flush=True)
 
@@ -924,12 +938,18 @@ def launch(args):
         docker("start", cid)
         execute = ("exec", "-w", "/workspace", "-e", f"MAX_CYCLES={args.cycles}",
                    "-e", "AUTOLOOP_CONFIG=.autoloop/config",
-                   "-e", "AUTOLOOP_AGENT=codex", cid)
+                   "-e", "AUTOLOOP_AGENT=codex",
+                   "-e", f"AUTOLOOP_MAX_USAGE={args.max_usage or ''}", cid)
         print("autoloop: checking workspace and isolation", flush=True)
         startup_check(docker, execute, args)
         if args.diagnose:
             print("Result: DIAGNOSTICS PASSED")
             return
+        if args.max_usage is not None:
+            try:
+                docker(*execute, "grep", "-q", "AUTOLOOP_MAX_USAGE", ".autoloop/codex-usage.py")
+            except Failure:
+                raise Failure("update the loop scripts in .autoloop before using --max-usage") from None
         try:
             docker(*execute, "sh", "-ec", LOGIN[args.agent])
         except Failure as error:

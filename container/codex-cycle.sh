@@ -96,9 +96,20 @@ codex_cli() {
 }
 
 # Prints "allowed", "limited", "limited <UTC time>" or "unknown". Reading must not change a watched file, so the
-# bundled skills (written to CODEX_HOME/skills by default) stay off here.
+# bundled skills (written to CODEX_HOME/skills by default) stay off here. $1: optional highest usage in percent.
+# The percentages go to stderr (the private log), where the launcher picks up exactly this line.
 codex_usage() {
-  usage=$(codex_cli app-server -c skills.bundled.enabled=false 2>/dev/null) || usage=unknown
+  usage=$(
+    AUTOLOOP_MAX_USAGE=$1
+    export AUTOLOOP_MAX_USAGE
+    codex_cli app-server -c skills.bundled.enabled=false 2>/dev/null
+  ) || usage=unknown
+  windows=$(printf '%s\n' "$usage" | sed -n 2p)
+  usage=$(printf '%s\n' "$usage" | sed -n 1p)
+  case $windows in
+    "" | *[!0123456789:\ ]*) ;;
+    *) printf '%s\n' "codex cycle: usage $windows" >&2 ;;
+  esac
   case $usage in
     allowed | limited) printf '%s\n' "$usage" ;;
     "limited "*)
@@ -306,10 +317,10 @@ stop_on_feature() {
   report "$1" "" "$2"
 }
 
-# Succeeds only when Codex itself says that the included usage is used up.
+# Succeeds only when Codex itself says that the included usage is used up, or has reached $1 percent.
 usage_limited() {
   [ "$(autoloop_agent)" = codex ] || return 1
-  usage=$(codex_usage)
+  usage=$(codex_usage "${1:-}")
   resets_at=
   case $usage in
     limited) ;;
@@ -390,9 +401,15 @@ codex_main() {
     fi
   fi
   # Before the first prompt: no branch and no model call without included usage.
-  if usage_limited; then
+  max_usage=${AUTOLOOP_MAX_USAGE:-}
+  if usage_limited "$max_usage"; then
     check_policy
     report usage-limited "" "Codex usage limit reached; nothing was started"
+  fi
+  if [ -n "$max_usage" ] && [ "$usage" = unknown ]; then
+    # An unattended start needs a known state. A start by hand goes on.
+    check_policy
+    report usage-limited "" "Could not read the Codex usage state; nothing was started"
   fi
   check_policy
   feature="feat/autocycle-$(date -u +%Y%m%d-%H%M%S)-$$"

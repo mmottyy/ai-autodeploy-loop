@@ -1,0 +1,15 @@
+# ~/.config/systemd/user/autoloop@.service (template unit; the instance name is the project name)
+# Started by autoloop@<name>.timer. Looks for work and runs at most one Codex cycle.
+# Needs ~/.config/autoloop/auto/<name>.json. State: auto.sh <name> --status
+# Logs: journalctl --user-unit 'autoloop@<name>'
+# Change ExecStart (systemctl --user edit) if the reviewed checkout is not ~/ai-autodeploy-loop.
+[Unit]
+Description=autoloop (%i): look for work and run at most one cycle
+
+[Service]
+Type=oneshot
+ExecStart=%h/ai-autodeploy-loop/auto.sh %i
+# Signal only auto.sh. It passes the signal to the launcher, which needs its children to clean up or roll back.
+KillMode=mixed
+TimeoutStopSec=6min
+NoNewPrivileges=yes
