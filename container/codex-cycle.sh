@@ -249,7 +249,13 @@ codex_publish_request() (
   printf '%s\n' "$1" >"$request_tmp" && ln -T -- "$request_tmp" .deploy/request
 )
 
+# Say the result before saving work or writing the report, so that a signal in between cannot hide it.
+announce() {
+  printf '%s\n' "codex cycle: result $1" >&2
+}
+
 fail() {
+  announce error
   printf '%s\n' "codex cycle: $1" >&2
   exit 1
 }
@@ -264,6 +270,7 @@ scan_staged() {
 }
 
 report() {
+  announce "$1"
   [ -d .deploy ] && [ ! -L .deploy ] || fail "invalid report directory"
   report_tmp=$(mktemp .deploy/.cycle.XXXXXX)
   jq -n --arg status "$1" --arg sha "${2:-}" --arg item "$item" --arg summary "${3:-}" \
@@ -304,6 +311,7 @@ workspace_restored() {
 }
 
 stop_on_feature() {
+  announce "$1"
   check_policy
   preserve_work "$1"
   # "Try again later" is only true when the work is saved and the workspace is ready again.

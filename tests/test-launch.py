@@ -204,12 +204,15 @@ class Labels(unittest.TestCase):
         with tempfile.TemporaryFile() as log, patch("builtins.print") as shown:
             log.write(b"codex cycle: usage 300:20\ncodex cycle: agent started\ncodex cycle: usage 300:100\n"
                       + cycle + b"codex cycle: usage 300:7\ncodex cycle: agent not started\n"
-                      b"x codex cycle: agent started\ncodex cycle: agent started secret-marker\n")
+                      b"x codex cycle: agent started\ncodex cycle: agent started secret-marker\n"
+                      b"codex cycle: result test-failed\ncodex cycle: result secret-marker=1\n"
+                      b"[autoloop 2026-01-01 00:00:00] interrupted\n[autoloop 2026-01-01 00:00:00] interrupted x\n")
             show(log)
         self.assertEqual([c.args[0] for c in shown.call_args_list], [
             "autoloop: usage before the cycle: 5h 20%", "autoloop: agent started",
             "autoloop: usage after the failed run: 5h 100%", "autoloop: usage before the cycle: 5h 7%",
-            "autoloop: agent not started"])
+            "autoloop: agent not started", "autoloop: cycle result: test-failed",
+            "autoloop: the loop ended without a result"])
 
     def test_usage_limit(self):
         message = runpy.run_path(str(ROOT / "host/bin/launch.py"))["usage_limit"]

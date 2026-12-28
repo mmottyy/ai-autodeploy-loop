@@ -120,6 +120,10 @@ fi
 case $(git branch --show-current) in feat/*) ;; *) exit 2 ;; esac
 echo call >>"$CASE/calls"
 case $MODE in
+  interrupt | interrupt-policy)
+    if [ "$MODE" = interrupt-policy ]; then echo changed >>"$CODEX_HOME/config.toml"; fi
+    touch "$CASE/ready"
+    exec sleep 20 ;;
   hold)
     while [ ! -f "$CASE/release-agent" ]; do sleep 0.05; done ;;
   agent-timeout)
@@ -528,6 +532,24 @@ for mode in usage-null usage-error usage-bad usage-exit usage-hang; do
   fi
 done
 
+# A signal in the middle: no result, unless a watched file changed. The next start would accept the new hashes.
+for mode in interrupt interrupt-policy; do
+  setup "$mode"
+  code=0
+  MAX_CYCLES=1 setsid sh "$ROOT/container/autoloop.sh" >"$CASE/log" 2>&1 &
+  loop=$!
+  for _ in $(seq 200); do [ ! -e "$CASE/ready" ] || break; sleep 0.05; done
+  kill -TERM "-$loop"
+  wait "$loop" || code=$?
+  if [ "$mode" = interrupt ]; then
+    [ "$code" -eq 130 ] && grep -qE '^\[autoloop [0-9: -]+\] interrupted$' "$CASE/log"
+    if grep -qE 'stopping: |cycle: result ' "$CASE/log"; then exit 1; fi
+    echo "ok - $mode"
+  else
+    check_stop 'interrupted, and a watched file' 130
+  fi
+done
+
 setup usage-skills
 run
 check_stop 'a watched file'
@@ -569,6 +591,7 @@ for mode in test-failed verify-fails post-merge-fail; do
   if [ "$mode" = verify-fails ]; then
     feature=$(git branch --list 'feat/*' --format='%(refname:short)')
     [ "$(git log -1 --format=%s "$feature")" = 'wip: test-failed: First task' ]
+    grep -qx 'codex cycle: result test-failed' "$CASE/log"
   fi
 done
 

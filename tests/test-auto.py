@@ -102,7 +102,8 @@ class Auto(unittest.TestCase):
     CYCLE = ("--cycles", "1", "--max-usage", "80")
     IMPORT = ("--import-backlog", "backlog/next")
     RECOVER = [("--recover",), ("--sync-backlog", "--recover")]
-    INTERRUPTED = (143, "autoloop: interrupted (exit 143)")
+    INTERRUPTED = (143, "autoloop: starting codex", "autoloop: the loop ended without a result",
+                   "autoloop: interrupted (exit 143)")
     FREE = "autoloop: agent not started"
 
     def until_over(self):
@@ -315,14 +316,62 @@ class Auto(unittest.TestCase):
             self.run_auto("--resume")
             self.run_auto()
 
+    def test_waiting_or_importing_does_not_forget_an_interruption(self):
+        refused = (75, self.FREE, STOP + "the agent usage limit is reached (reset time unknown)")
+        for between in ("wait", "import"):
+            with self.subTest(between=between):
+                self.results = [self.INTERRUPTED, 0, 0]
+                self.run_auto(code=143)
+                if between == "wait":
+                    self.results += [refused]
+                    self.run_auto()
+                    self.assertEqual((self.state()["status"], self.state()["interrupted"]), ("waiting", 1))
+                    self.until_over()
+                    self.results = [self.INTERRUPTED]
+                else:
+                    self.commit(BACKLOG + "x\n", "backlog/next")
+                    self.results += [0, self.INTERRUPTED]
+                self.assertIn("interrupted twice", self.run_auto(code=1))
+                self.edit(status="idle", reason="", runs=[], until=0)
+        # A run that really reached its end clears it.
+        self.results = [self.INTERRUPTED, 0, 0, 0, self.INTERRUPTED]
+        self.run_auto(code=143)
+        self.run_auto()
+        self.run_auto(code=143)
+        self.assertEqual(self.state()["interrupted"], 1)
+
     def test_unclean_interruption_stops(self):
-        for lines in (("autoloop: graceful shutdown incomplete", self.INTERRUPTED[1]),
-                      ("autoloop: stop failed; forcing removal", self.INTERRUPTED[1]),
-                      ("autoloop: docker exec failed (exit 143)",)):
-            self.results = [(143, *lines)]
-            self.run_auto(code=1)
-            self.assertEqual(self.state()["status"], "stopped")
-            self.run_auto("--resume")
+        end = self.INTERRUPTED[-1]
+        for lines in (("autoloop: graceful shutdown incomplete", *self.INTERRUPTED[1:]),
+                      ("autoloop: stop failed; forcing removal", *self.INTERRUPTED[1:]),
+                      ("autoloop: starting codex", end), ("autoloop: docker exec failed (exit 143)",)):
+            with self.subTest(lines=lines):
+                self.results = [(143, *lines)]
+                self.run_auto(code=1)
+                self.assertEqual(self.state()["status"], "stopped")
+                self.run_auto("--resume")
+
+    def test_a_known_failure_outranks_the_interruption(self):
+        for line in (STOP + "a human decision is needed", STOP + "tests kept failing",
+                     STOP + "deploy result is needs-human (check the host journal)", STOP + "deploy result is fail (check the host journal)",
+                     STOP + "interrupted, and a watched file (config) changed. A human should check",
+                     STOP + "the agent usage limit is reached (reset time unknown)",
+                     "autoloop: backlog sync stopped: deploy failed; check the private sync log (exit 1)",
+                     *("autoloop: cycle result: " + name for name in
+                       ("needs-human", "test-failed", "needs-dependency", "error", "usage-limited", "new-word"))):
+            with self.subTest(line=line):
+                self.calls.clear()
+                self.results = [(143, *self.INTERRUPTED[1:3], line, self.INTERRUPTED[3])]
+                out = self.run_auto(code=1)
+                self.assertIn(line.rpartition(": ")[2].partition(" (")[0], out)
+                self.run_auto()
+                self.run_auto()
+                self.assertEqual((self.state()["status"], self.calls), ("stopped", [self.CYCLE]))
+                self.edit(status="idle", reason="", runs=[])
+        # A finished item is no failure. The check after the interruption finds out whether it was deployed.
+        self.results = [(143, "autoloop: starting codex", "autoloop: cycle result: ready", *self.INTERRUPTED[2:])]
+        self.run_auto(code=143)
+        self.assertEqual(self.state()["status"], "recovering")
 
     def test_the_checked_tip_is_recorded(self):
         self.commit(BACKLOG + "x\n", "backlog/next")

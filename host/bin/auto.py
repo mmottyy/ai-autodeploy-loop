@@ -247,15 +247,19 @@ def start(name, *options):
 
 
 def why(lines):
-    """The last reason of the loop and of the launcher, without its log paths."""
+    """The last reason of the loop (or the result of its cycle) and of the launcher, without its log paths."""
     found = {}
     for line in lines:
         loop = re.fullmatch(r"\[autoloop [0-9: -]+\] stopping: ([ -~]+)", line)
         own = re.fullmatch(r"autoloop: ([ -~]+)", line)
         if loop:
             found["loop"] = loop[1]
-        elif own and own[1] != "finished" and not own[1].startswith("private log "):
-            found["launcher"] = own[1]
+        elif own and own[1].startswith("cycle result: "):
+            found.setdefault("loop", own[1])
+        elif own and (" (exit " in own[1] or own[1].startswith((
+                "graceful shutdown", "stop failed", "operation timed out", "check Docker"))):
+            if "launcher" not in found or not own[1].startswith("interrupted "):
+                found["launcher"] = own[1]
     return "; ".join(found[k] for k in ("loop", "launcher") if k in found)[:300] or "no reason was given"
 
 
@@ -270,6 +274,19 @@ def reset_of(lines, now):
             # A minute of slack, never in the past and never far away.
             return int(min(max(reset + 60, now + 60), now + MAX_WAIT))
     return int(now + UNKNOWN_WAIT)
+
+
+def only_interrupted(code, lines):
+    """The run was cut off, cleaned up, and had nothing else to say. A known result always comes first."""
+    if f"autoloop: interrupted (exit {code})" not in lines:
+        return False
+    for line in lines:
+        if (re.match(r"\[autoloop [0-9: -]+\] stopping: |autoloop: backlog sync (?:stopped|failed)", line)
+                or "graceful shutdown incomplete" in line or "stop failed" in line
+                or line.startswith("autoloop: cycle result: ") and not line.endswith((": ready", ": no-work"))):
+            return False
+    # Once the loop ran, it has to confirm this itself.
+    return "autoloop: starting codex" not in lines or "autoloop: the loop ended without a result" in lines
 
 
 def run(state, step, name, *options, **changes):
@@ -292,8 +309,8 @@ def run(state, step, name, *options, **changes):
         # Only a refusal before the first prompt is free. Anything else may have spent usage.
         free = "autoloop: agent not started" in lines and "autoloop: agent started" not in lines
         until = reset_of(lines, now)
-        state.save(status="waiting", reason="usage limit", until=until, step="", interrupted=0,
-                   **({"runs": before["runs"]} if free else {}))
+        state.save(status="waiting", reason="usage limit", until=until, step="",
+                   **({"runs": before["runs"]} if free else {"interrupted": 0}))
         say(f"waiting for usage until {when(until)}")
         return 0, lines
     if "autoloop: workspace or agent profile in use (exit 73)" in lines or any(
@@ -302,8 +319,7 @@ def run(state, step, name, *options, **changes):
         state.save(**before, step="")
         say("something else is using this project; trying again later")
         return 0, lines
-    clean = not any("graceful shutdown incomplete" in line or "stop failed" in line for line in lines)
-    if clean and code in STOPPED_BY and f"autoloop: interrupted (exit {code})" in lines:
+    if code in STOPPED_BY and only_interrupted(code, lines):
         if state.data["interrupted"]:
             return state.stop(f"{step}: interrupted twice in a row"), lines
         # The launcher cleaned up and said so (shutdown, systemctl stop). The next step reconciles first.
@@ -373,7 +389,7 @@ def advance(name, config, state, prod, bare, branch, remote):
         tips = [line[4:] for line in lines if re.fullmatch(r"tip=[0-9a-f]{40}", line)]
         if len(tips) != 1:
             return state.stop("import: the launcher did not report what it checked")
-        state.rest(imported=tips[0], interrupted=0)
+        state.rest(imported=tips[0])
         items = pending(prod)
         behind = False  # the import has just synced both
 

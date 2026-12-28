@@ -34,6 +34,19 @@ stop() {
   exit "${2:-1}"
 }
 
+# A signal ends the run without a result. Say so only when nothing needs a human: the next start records
+# new hashes and would no longer notice a watched file that changed in this run.
+# shellcheck disable=SC2329 # called by the trap in main
+interrupted() {
+  trap '' HUP INT TERM
+  if [ -z "${BASE:-}" ] || [ "$(guard_hash)" = "$BASE" ]; then
+    log "interrupted"
+  else
+    log "stopping: interrupted, and a watched file (permissions, instructions, config, this script) changed. A human should check"
+  fi
+  exit 130
+}
+
 is_sha() {
   case $1 in
     *[!0123456789abcdef]* | "") return 1 ;; # spelled out: no locale-dependent ranges
@@ -179,7 +192,7 @@ load_config() {
     # Give each run its own temporary directory.
     TMPDIR=$(mktemp -d /tmp/autoloop-codex.XXXXXX)
     trap 'rm -rf -- "$TMPDIR"' EXIT
-    trap 'exit 130' HUP INT TERM
+    trap interrupted HUP INT TERM
     export TMPDIR
     export CODEX_HOME
     # Subscription logins only: API keys in the environment would switch billing and widen exposure.

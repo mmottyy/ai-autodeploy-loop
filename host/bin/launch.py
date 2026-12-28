@@ -635,6 +635,11 @@ def show_events(log):
                 window_name(*map(int, part.split(b":"))) for part in usage[1].split()), flush=True)
         if re.fullmatch(rb"\[autoloop [0-9: -]+\] cycle [0-9]+: [ -~]+\n", line):
             started = False
+        result = re.fullmatch(rb"(?:codex|claude) cycle: result ([a-z-]{1,20})\n", line)
+        if result:
+            print(f"autoloop: cycle result: {result[1].decode()}", flush=True)
+        if re.fullmatch(rb"\[autoloop [0-9: -]+\] interrupted\n", line):
+            print("autoloop: the loop ended without a result", flush=True)
         if line == b"codex cycle: agent started\n":
             started = True
             print("autoloop: agent started", flush=True)
