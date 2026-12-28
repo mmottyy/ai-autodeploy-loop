@@ -10,6 +10,7 @@ import signal
 import subprocess
 import tempfile
 import time
+import tracemalloc
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -181,6 +182,28 @@ class Labels(unittest.TestCase):
             time.tzset()
             self.assertNotIn("secret-marker", shown)
             self.assertEqual("at 2026-01-02 12:04 JST" in shown, reset, shown)
+
+    def test_usage_limit_reads_only_the_tail(self):
+        message = runpy.run_path(str(ROOT / "host/bin/launch.py"))["usage_limit"]
+        line = (b"[autoloop 2026-01-01 00:00:00] stopping: the agent usage limit is reached "
+                b"(resets at 2026-01-02T03:04:05Z)\n")
+        with tempfile.TemporaryFile() as log:
+            log.truncate(32 << 20)
+            log.seek(0, os.SEEK_END)
+            log.write(b"\n" + line)
+            tracemalloc.start()
+            try:
+                shown = message(log)
+                peak = tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+            self.assertIn(" at 2026-01-0", shown)
+            self.assertLess(peak, 1 << 20)
+            # Text that only looks like the start of a line because the tail begins there.
+            log.seek(0)
+            log.truncate()
+            log.write(b"x" * 100 + line + b"y" * (8192 - len(line)))
+            self.assertNotIn(" at 2026-01-0", message(log))
 
     def test_root_skips_only_launcher_fixtures(self):
         with patch("os.getuid", return_value=0):

@@ -71,7 +71,7 @@ case $operation in
     allowed=true used=20
     case $MODE in
       limited-*) allowed=false used=100 ;;
-      quota) if [ -e "$CASE/calls" ]; then allowed=false used=100; fi ;;
+      quota*) if [ -e "$CASE/calls" ]; then allowed=false used=100; fi ;;
       usage-null) allowed=null used=100 ;;
       usage-error) echo '{"id":2,"error":{"code":-32600,"message":"fixture-secret"}}'; exit 0 ;;
       usage-bad) echo 'fixture-secret {'; exit 0 ;;
@@ -124,7 +124,10 @@ case $MODE in
     setsid sh -c 'trap "" TERM; echo "$$" >"$CASE/tool.pid"; exec sleep 20' &
     wait ;;
   exit) echo fixture-secret; exit 3 ;;
-  quota) echo partial >>app.txt; echo 'You have reached your usage limit: fixture-secret' >&2; exit 1 ;;
+  quota*)
+    echo partial >>app.txt
+    if [ "$MODE" = quota-staged ]; then git add app.txt; fi
+    echo 'You have reached your usage limit: fixture-secret' >&2; exit 1 ;;
   no-json) exit 0 ;;
   bad-json) printf '%s' '{"status": "ready" fixture-secret' >"$response"; exit 0 ;;
   bad-status) printf '%s' '{"status":"fixture-secret"}' >"$response"; exit 0 ;;
@@ -156,7 +159,7 @@ cat >"$TEST_ROOT/bin/gitleaks" <<'EOF'
 set -eu
 [ "$1 $2 $3 $4 $5" = 'git --pre-commit --staged --redact --ignore-gitleaks-allow' ]
 git diff --cached --name-only >>"$CASE/scans"
-if [ "$MODE" = secret-scan ]; then
+if [ "$MODE" = secret-scan ] || [ "$MODE" = quota-secret ]; then
   echo fixture-secret >&2
   exit 1
 fi
@@ -460,6 +463,31 @@ check_stop 'the agent usage limit is reached (resets at ' 75
 [ "$(git branch --show-current)" = main ] && [ -z "$(git status --porcelain)" ]
 [ "$(git log -1 --format=%s "$(git branch --list 'feat/*' --format='%(refname:short)')")" = 'wip: usage-limited: First task' ]
 grep -qxF -- '- [ ] First task' BACKLOG.md
+
+# The work cannot be saved, or the way back fails: keep everything and ask a human instead of exit 75.
+real_git=$(command -v git)
+for mode in quota-staged quota-secret quota-no-switch; do
+  setup "$mode"
+  if [ "$mode" = quota-no-switch ]; then
+    mkdir "$CASE/bin"
+    cat >"$CASE/bin/git" <<EOF
+#!/bin/sh
+case " \$* " in *" switch main "*) exit 1 ;; esac
+exec "$real_git" "\$@"
+EOF
+    chmod +x "$CASE/bin/git"
+    (PATH="$CASE/bin:$PATH"; run; echo "$code" >"$CASE/code")
+    code=$(cat "$CASE/code")
+  else
+    run
+  fi
+  check_stop 'a human decision is needed'
+  jq -e '.status == "needs-human" and (has("resets_at") | not)' .deploy/cycle.json >/dev/null
+  [ "$(git rev-parse main)" = "$original" ] && [ -z "$(find .deploy -name 'request*' -print -quit)" ]
+  case $(git branch --show-current) in feat/autocycle-*) ;; *) exit 1 ;; esac
+  grep -qxF partial app.txt
+  grep -qxF -- '- [ ] First task' BACKLOG.md
+done
 
 # An unreadable state never counts as a limit, and never blocks a start by hand.
 for mode in usage-null usage-error usage-bad usage-exit usage-hang; do

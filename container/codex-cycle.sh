@@ -290,9 +290,19 @@ preserve_work() {
   fi
 }
 
+# Whether the next start would pass: the target branch at the original commit, and nothing left over.
+workspace_restored() {
+  [ "$(git branch --show-current)" = "$branch" ] && [ "$(git rev-parse HEAD)" = "$base" ] &&
+    leftover=$(git status --porcelain) && [ -z "$leftover" ]
+}
+
 stop_on_feature() {
   check_policy
   preserve_work "$1"
+  # "Try again later" is only true when the work is saved and the workspace is ready again.
+  if [ "$1" = usage-limited ] && ! workspace_restored; then
+    report needs-human "" "Codex usage limit reached, but the workspace could not be restored; check $feature"
+  fi
   report "$1" "" "$2"
 }
 

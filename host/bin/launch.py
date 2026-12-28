@@ -472,9 +472,13 @@ def show_events(log):
 
 def usage_limit(log):
     """The loop's own message for exit 75, with the reset in the host's time zone."""
-    log.seek(0)
+    start = max(0, log.seek(0, os.SEEK_END) - 8192)
+    log.seek(start)
+    tail = log.read(8192)
+    if start:  # the first line may be cut
+        tail = tail.partition(b"\n")[2]
     times = re.findall(rb"^\[autoloop [0-9: -]+\] stopping: the agent usage limit is reached "
-                       rb"\(resets at ([0-9TZ:-]{20})\)$", log.read()[-8192:], re.MULTILINE)
+                       rb"\(resets at ([0-9TZ:-]{20})\)$", tail, re.MULTILINE)
     message = "usage limit reached; nothing is broken, start again after the reset"
     try:
         reset = datetime.strptime(times[-1].decode(), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
