@@ -462,6 +462,8 @@ SELinux 環境では、新しい workspace と state を1つの準備用コン�
 
 ## 開発
 
+エージェントに開発を任せるときのルールは [AGENTS.md](AGENTS.md)（日本語）。
+
 ```
 make test     # または ./scripts/test.sh
 make lint     # すべての *.sh に shellcheck(CI では push と PR のたびに両方を実行する)
