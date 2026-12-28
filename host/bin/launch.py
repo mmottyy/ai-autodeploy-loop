@@ -808,11 +808,12 @@ SYNC_REASONS = (
     "gitleaks found a secret (or could not run). Nothing was pushed",
     "files outside the allowlist changed. Review, then deploy with --reviewed",
     "merge commits since the last deploy. Review, then deploy with --reviewed",
+    "cannot update the workspace",  # last: a more precise reason wins
 )
 
 
 def sync_failure(log, service):
-    log.seek(max(0, log.tell() - 8192))
+    log.seek(max(0, log.seek(0, os.SEEK_END) - 8192))
     lines = set(log.read(8192).splitlines())
     for reason in SYNC_REASONS:
         message = "backlog sync stopped: " + reason
@@ -839,6 +840,50 @@ def stop_sync(proc):
         proc.wait()
     except ProcessLookupError:
         proc.wait()
+
+
+def sync_reported_failure(log):
+    """Whether the helper reported any failure, also one we do not print."""
+    log.seek(0)
+    while True:
+        line = log.readline(4096)
+        if not line:
+            return False
+        if re.match(rb"(?:autodeploy\[[a-z0-9-]+\]: )?backlog sync stopped: ", line):
+            return True
+
+
+def run_sync(command, log, service, deadline, **options):
+    """Run the deploy helper to its end. Its result always comes before an interruption.
+
+    A signal is only noted here, so it cannot get between the end of the helper and the look at its result.
+    """
+    signals = []
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda number, _frame: signals.append(number))
+    timeout = False
+    with subprocess.Popen(command, stderr=log, start_new_session=True, **options) as proc:
+        while proc.poll() is None:
+            timeout = not signals and time.monotonic() >= deadline
+            if signals or timeout:
+                stop_sync(proc)
+                break
+            try:
+                proc.wait(timeout=0.2)
+            except subprocess.TimeoutExpired:
+                pass
+    if timeout:
+        raise subprocess.TimeoutExpired("sync", 0)
+    # The helper exits with 143 only when it was cut off without a failure. Anything else is unknown.
+    cut_off = signals and proc.returncode == 143 and not sync_reported_failure(log)
+    if proc.returncode and not cut_off:
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(sig, signal.SIG_IGN)
+        raise Failure(sync_failure(log, service))
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, cancel)
+    if signals:
+        cancel(signals[0], None)
 
 
 def launch(args):
@@ -908,17 +953,9 @@ def launch(args):
                 command = ["sh", helper, service, action, work, image, level]
                 if importing:
                     command.append(args.import_backlog)
-                with subprocess.Popen(command, env=env,
-                                      stdin=subprocess.PIPE if importing else subprocess.DEVNULL,
-                                      stdout=None if importing else log, stderr=log,
-                                      start_new_session=True) as proc:
-                    try:
-                        code = proc.wait(timeout=max(0, deadline - time.monotonic()))
-                    except BaseException:
-                        stop_sync(proc)
-                        raise
-                if code:
-                    raise Failure(sync_failure(log, service))
+                run_sync(command, log, service, deadline, env=env,
+                         stdin=subprocess.PIPE if importing else subprocess.DEVNULL,
+                         stdout=None if importing else log)
             print("autoloop: backlog synced", flush=True)
             if importing:
                 return

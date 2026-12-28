@@ -450,7 +450,7 @@ A systemd timer calls `./auto.sh NAME` every 10 minutes. One step imports new ta
 | success, no work | look again in 10 minutes |
 | usage limit, or unknown usage | no Codex before the reset (1 hour if unknown, at most 6), then read it again. Nothing to do for you. **New tasks are still imported meanwhile** |
 | a loop started by hand is using the project | try again in 10 minutes |
-| interrupted with a finished cleanup (normal reboot, `systemctl stop`) | the next step uses no Codex: it recovers a leftover branch and checks that workspace, remote and production agree, then goes on. Twice in a row stops it |
+| interrupted with a finished cleanup (normal reboot, `systemctl stop`) | the next step uses no Codex: it recovers a leftover branch and checks that workspace, remote and production agree, then goes on. Twice in a row stops it. **A failure that was already known (check, import) comes first and stops it. So does a deployment cut off before it succeeded** |
 | killed or power loss, result unknown | **stopped** |
 | any other failure (verification, deploy, needs a human, login) | **stopped**: nothing starts until `--resume` |
 

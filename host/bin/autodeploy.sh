@@ -293,6 +293,37 @@ on_exit() {
   exit "$code"
 }
 
+# Run a command whose failure decides the outcome. In sync, log that failure before anything else can happen:
+# a signal during its cleanup or rollback ends this script with 143 right after it, whatever the result was.
+# (Do not look at $? in the signal trap instead: in bash it can still hold an older status.)
+decided() ( # decided <reason> <command...>
+  reason=$1
+  shift
+  [ "$MODE" != sync ] || trap : TERM INT HUP # wait for the command; it gets the signal itself
+  exit_code=0
+  "$@" || exit_code=$?
+  case $1:$exit_code in
+    # A scan ended by the signal changed nothing. A deployment may have failed and been in its rollback.
+    *:0 | scan_secrets:129 | scan_secrets:130 | scan_secrets:143) ;;
+    *) [ "$MODE" != sync ] || log "backlog sync stopped: $reason" ;;
+  esac
+  exit "$exit_code"
+)
+
+scan_secrets() (
+  if [ -n "$GITLEAKS_CMD" ]; then
+    set -f # split on spaces only; no glob expansion
+    # shellcheck disable=SC2086 # split into command and arguments on purpose
+    exec $GITLEAKS_CMD "$BARE" "$SHA" 9>&-
+  fi
+  exec docker run --rm -v "$BARE:/repo:ro" "$GITLEAKS_IMAGE" git /repo --redact -v --log-opts="$SHA" 9>&-
+)
+
+deploy_production() (
+  # shellcheck disable=SC2086 # split into command and arguments on purpose
+  set -f && cd "$PROD" && exec $DEPLOY_CMD "$SHA" 9>&-
+)
+
 # Read the first line of request (do not block if it was replaced by a FIFO). Logs go to stderr (journald)
 read_request() {
   if [ -L "$REQ_DIR" ] || [ ! -d "$REQ_DIR" ]; then
@@ -341,7 +372,11 @@ list_urls() { # list_urls <rev> <output file>
 # Feed the pack to a separate offline container without the agent HOME.
 sync_workspace() (
   pack=$(mktemp "$STATE_DIR/pack.XXXXXXXX")
-  trap 'rm -f -- "$pack"' EXIT
+  # Failures of the container have logged their reason already. This covers everything else.
+  trap 'code=$?
+    rm -f -- "$pack"
+    case $code in 0 | 129 | 130 | 143) ;; *) log "backlog sync stopped: cannot update the workspace" ;; esac
+    exit "$code"' EXIT
   printf '%s\n' "$PREV..$SHA" | bgit pack-objects --revs --stdout >"$pack"
   set --
   if [ "$level" != none ]; then
@@ -408,6 +443,9 @@ main() {
         [ "$#" -eq 4 ] || usage
       fi
       MODE=sync
+      # Defer termination until the foreground command (deploy: with its rollback) has finished.
+      # The launcher reads 143 without a logged failure as "cut off, nothing had failed".
+      trap 'exit 143' TERM INT HUP
       workspace=$2
       image=$3
       level=$4
@@ -445,8 +483,6 @@ main() {
   find "$STATE_DIR" -maxdepth 1 -name 'attempts-*' -mtime +30 -exec rm -f {} + 2>/dev/null || true
 
   if [ "$MODE" = sync ]; then
-    # Defer termination until the foreground deploy has finished rollback.
-    trap 'exit 143' TERM INT HUP
     marker=$STATE_DIR/sync-deploying
     [ "$REPO" = "$workspace" ] || finish fail "workspace mismatch"
     changes=$(git -C "$PROD" status --porcelain)
@@ -623,18 +659,8 @@ check_revision() {
   fi
 
   # 5. Secret scanning (all history up to the SHA)
-  gl_ok=0
-  if [ -n "$GITLEAKS_CMD" ]; then
-    set -f # split on spaces only; no glob expansion
-    # shellcheck disable=SC2086 # split into command and arguments on purpose
-    $GITLEAKS_CMD "$BARE" "$SHA" 9>&- || gl_ok=$?
-    set +f
-  else
-    docker run --rm -v "$BARE:/repo:ro" "$GITLEAKS_IMAGE" git /repo --redact -v --log-opts="$SHA" 9>&- || gl_ok=$?
-  fi
-  if [ "$gl_ok" -ne 0 ]; then
-    finish fail "gitleaks found a secret (or could not run). Nothing was pushed"
-  fi
+  no_scan="gitleaks found a secret (or could not run). Nothing was pushed"
+  decided "$no_scan" scan_secrets || finish fail "$no_scan"
 }
 
 process_revision() {
@@ -695,11 +721,9 @@ process_revision() {
   # 7. Deploy (contract: DEPLOY_CMD <SHA> in PROD exits 0 on success and rolls back by itself on failure)
   # DEPLOY_CMD comes from the host-only config. It is split on spaces on purpose (fixed arguments are fine);
   # set -f stops glob expansion against file names in PROD, and shell syntax in it is never interpreted.
-  # shellcheck disable=SC2086 # split into command and arguments on purpose
-  if ! (set -f && cd "$PROD" && exec $DEPLOY_CMD "$SHA") 9>&-; then
-    if [ "$MODE" = sync ]; then
-      finish fail "deploy failed; check the private sync log"
-    fi
+  no_deploy="deploy failed; check the private sync log"
+  if ! decided "$no_deploy" deploy_production; then
+    [ "$MODE" != sync ] || finish fail "$no_deploy"
     finish fail "deploy failed (the deploy command should have rolled back). Check journald"
   fi
 
@@ -730,6 +754,7 @@ verify_lock() {
 }
 
 cleanup_import() {
+  trap '' TERM INT HUP # the exit code is decided; a signal must neither change it nor cut this short
   if [ -s "$scratch/cid" ]; then
     if local_docker rm -f "$(cat "$scratch/cid")" >/dev/null 2>&1; then
       wait "$holder" || :
