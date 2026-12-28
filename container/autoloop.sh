@@ -13,7 +13,7 @@
 #   AUTOLOOP_CYCLE_CMD (stdin </dev/null) -> read .deploy/cycle.json (stop unless status is "ready")
 #   -> run AUTOLOOP_VERIFY_CMD again here (do not trust the agent's own report)
 #   -> write the SHA to .deploy/request -> wait for .deploy/result-<SHA> from the host -> next cycle if ok
-# cycle.json: {"status": "ready|no-work|test-failed|needs-dependency|needs-human|error", "sha": "<40 hex, ready only>", ...}
+# cycle.json: {"status": "ready|no-work|usage-limited|test-failed|needs-dependency|needs-human|error", "sha": "<40 hex, ready only>", ...}
 # The cycle itself must never write .deploy/request or .deploy/result-*.
 #
 # Stops on: any status other than ready, failed verification, a deploy result other than ok, a timeout,
@@ -265,6 +265,15 @@ main() {
     case $status in
       ready) ;;
       no-work) stop "nothing to do (the backlog is empty)" 0 ;;
+      usage-limited)
+        # 75 (EX_TEMPFAIL): nothing is broken, start again after the reset. The time comes from the
+        # container, so only an exact UTC timestamp is repeated.
+        resets_at=$(json_field .deploy/cycle.json resets_at) || resets_at=
+        case $resets_at in
+          [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z)
+            stop "the agent usage limit is reached (resets at $resets_at)" 75 ;;
+        esac
+        stop "the agent usage limit is reached (reset time unknown)" 75 ;;
       test-failed) stop "tests kept failing" ;;
       needs-dependency) stop "a new dependency is needed (ask a human first)" ;;
       needs-human) stop "a human decision is needed" ;;

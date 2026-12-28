@@ -256,6 +256,8 @@ host-only 0600 log may contain secrets. Keep it private and rotate it.
 Ctrl-C (130), termination (143) or a launcher timeout (124) requests TERM
 for the loop process group and allows up to eight seconds before container
 cleanup. Otherwise the loop status is returned. Only the new container is removed.
+Exit 75 means the Codex usage limit is reached. Nothing is broken: run the same
+command again after the reset time it shows (when known).
 
 After interruption, inspect `docker ps -a --filter label=autoloop.run`.
 Use `--filter label=autoloop.run=ID` with the printed ID to identify a specific

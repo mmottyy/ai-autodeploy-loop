@@ -10,6 +10,7 @@ import signal
 import subprocess
 import tempfile
 import time
+import tracemalloc
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -141,6 +142,68 @@ class Labels(unittest.TestCase):
         with tempfile.TemporaryFile() as log:
             log.write(b"autodeploy[demo]: backlog sync stopped: secret-marker\n")
             self.assertNotIn("secret-marker", reason(log, "demo"))
+
+    def test_usage_states(self):
+        classify = runpy.run_path(str(ROOT / "container/codex-usage.py"))["classify"]
+        full, idle = {"usedPercent": 100, "resetsAt": 1500}, {"usedPercent": 99, "resetsAt": 1200}
+        week = {"usedPercent": 100, "resetsAt": 9000}
+
+        def state(allowed, *windows, **bucket):
+            bucket.update(zip(("primary", "secondary"), windows))
+            return classify({"ordinaryUsageAllowed": allowed, "rateLimits": bucket}, 1000)
+
+        # Only the server says "allowed". A percentage never does, in either direction.
+        self.assertEqual(state(True, full, rateLimitReachedType="rate_limit_reached"), "allowed")
+        self.assertEqual(state(None, idle), "unknown")
+        self.assertEqual(state(None, full), "unknown")
+        self.assertEqual(state(None, full, rateLimitReachedType="rate_limit_reached"), "limited 1500")
+        self.assertEqual(state(False, full, idle), "limited 1500")
+        self.assertEqual(state(False, full, week), "limited 9000")
+        self.assertEqual(state(False, idle), "limited")
+        for bad in (999, 1000 + 36 * 86400, "1500", None, True, 1500.5):
+            self.assertEqual(state(False, {"usedPercent": 100, "resetsAt": bad}), "limited")
+        buckets = {"other": {"primary": week}, "codex": {"primary": full}}
+        self.assertEqual(classify({"ordinaryUsageAllowed": False, "rateLimits": {"primary": week},
+                                   "rateLimitsByLimitId": buckets}, 1000), "limited 1500")
+        for bad in (None, [], "allowed", {}, {"ordinaryUsageAllowed": "true"}, {"rateLimits": []}):
+            self.assertEqual(classify(bad, 1000), "unknown")
+
+    def test_usage_limit(self):
+        message = runpy.run_path(str(ROOT / "host/bin/launch.py"))["usage_limit"]
+        line = "[autoloop 2026-01-01 00:00:00] stopping: the agent usage limit is reached "
+        for text, reset in ((line + "(resets at 2026-01-02T03:04:05Z)\n", True),
+                            (line + "(reset time unknown)\n", False),
+                            (line + "(resets at 2026-99-99T99:99:99Z)\n", False),
+                            ("secret-marker (resets at 2026-01-02T03:04:05Z)\n", False)):
+            with tempfile.TemporaryFile() as log, patch.dict(os.environ, TZ="JST-9"):
+                time.tzset()
+                log.write(b"secret-marker\n" + text.encode())
+                shown = message(log)
+            time.tzset()
+            self.assertNotIn("secret-marker", shown)
+            self.assertEqual("at 2026-01-02 12:04 JST" in shown, reset, shown)
+
+    def test_usage_limit_reads_only_the_tail(self):
+        message = runpy.run_path(str(ROOT / "host/bin/launch.py"))["usage_limit"]
+        line = (b"[autoloop 2026-01-01 00:00:00] stopping: the agent usage limit is reached "
+                b"(resets at 2026-01-02T03:04:05Z)\n")
+        with tempfile.TemporaryFile() as log:
+            log.truncate(32 << 20)
+            log.seek(0, os.SEEK_END)
+            log.write(b"\n" + line)
+            tracemalloc.start()
+            try:
+                shown = message(log)
+                peak = tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+            self.assertIn(" at 2026-01-0", shown)
+            self.assertLess(peak, 1 << 20)
+            # Text that only looks like the start of a line because the tail begins there.
+            log.seek(0)
+            log.truncate()
+            log.write(b"x" * 100 + line + b"y" * (8192 - len(line)))
+            self.assertNotIn(" at 2026-01-0", message(log))
 
     def test_root_skips_only_launcher_fixtures(self):
         with patch("os.getuid", return_value=0):
@@ -410,6 +473,10 @@ class Launch(Fixture):
         self.env["RESULT"] = "17"
         self.expect(17)
         self.assertTrue(self.log.read_text().endswith("loop\nstop\nrm\n"))
+
+    def test_usage_limit_exit(self):
+        self.env["RESULT"] = "75"
+        self.assertIn("usage limit reached", self.expect(75))
 
 
 @unittest.skipIf(os.getuid() == 0 or os.getgid() == 0, "launcher requires non-root UID and GID")
