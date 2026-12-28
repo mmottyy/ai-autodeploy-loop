@@ -1,14 +1,13 @@
 """Read the ChatGPT usage state of the logged-in Codex CLI. No prompt, no model call.
 
-codex-usage.py <codex app-server command...> prints one line:
+codex-usage.py <ceiling or ""> <codex app-server command...> prints one line:
   allowed | limited [reset as Unix seconds] | unknown
 and, if known, a second line with the windows as minutes:percent, e.g. "300:20 10080:3".
-AUTOLOOP_MAX_USAGE=<percent> also reports "limited" when a window has reached that percentage.
+A ceiling in percent (run.sh --max-usage, AUTOLOOP_MAX_USAGE) also reports "limited" when a window has reached it.
 Only these words and numbers leave this script. Account data and CLI errors do not.
 """
 
 import json
-import os
 import subprocess
 import sys
 import time
@@ -89,9 +88,9 @@ def read(command):
 
 if __name__ == "__main__":
     try:
-        limit = os.environ.get("AUTOLOOP_MAX_USAGE")
-        answer = read(sys.argv[1:])
-        print(classify(answer, time.time(), int(limit) if limit else None))
+        ceiling = int(sys.argv[1]) if sys.argv[1] else None
+        answer = read(sys.argv[2:])
+        print(classify(answer, time.time(), ceiling))
         known = [f"{m}:{u}" for m, u, _ in windows(answer)[0] if m is not None and u is not None and u <= 999]
         if known:
             print(*known)

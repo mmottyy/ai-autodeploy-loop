@@ -89,7 +89,7 @@ codex_cli() {
   if [ "$subcommand" = exec ]; then
     python3 -I .autoloop/codex-supervise.py "${AUTOLOOP_CODEX_TIMEOUT:-900}" "$@"
   elif [ "$subcommand" = app-server ]; then
-    python3 -I .autoloop/codex-supervise.py 30 python3 -I .autoloop/codex-usage.py "$@"
+    python3 -I .autoloop/codex-supervise.py 30 python3 -I .autoloop/codex-usage.py "${CODEX_USAGE_CEILING:-}" "$@"
   else
     "$@" 9>&-
   fi
@@ -99,11 +99,7 @@ codex_cli() {
 # bundled skills (written to CODEX_HOME/skills by default) stay off here. $1: optional highest usage in percent.
 # The percentages go to stderr (the private log), where the launcher picks up exactly this line.
 codex_usage() {
-  usage=$(
-    AUTOLOOP_MAX_USAGE=$1
-    export AUTOLOOP_MAX_USAGE
-    codex_cli app-server -c skills.bundled.enabled=false 2>/dev/null
-  ) || usage=unknown
+  usage=$(CODEX_USAGE_CEILING=${1:-} codex_cli app-server -c skills.bundled.enabled=false 2>/dev/null) || usage=unknown
   windows=$(printf '%s\n' "$usage" | sed -n 2p)
   usage=$(printf '%s\n' "$usage" | sed -n 1p)
   case $windows in

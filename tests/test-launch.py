@@ -516,7 +516,8 @@ class Launch(Fixture):
         self.assertEqual(code, 1, output)
         self.assertIn("update the loop scripts", output)
         self.assertNotIn("loop", self.log.read_text())
-        shutil.copy(ROOT / "container/codex-usage.py", self.control)
+        with (self.control / "codex-cycle.sh").open("a") as script:
+            script.write("# reads AUTOLOOP_MAX_USAGE\n")
         text = (self.control / "autoloop.sh").read_text()
         (self.control / "autoloop.sh").write_text('echo "$AUTOLOOP_MAX_USAGE" >"$HOME/max"\n' + text)
         self.assertEqual(start("--agent", "codex", "--max-usage", "80")[0], 0)

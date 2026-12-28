@@ -947,7 +947,7 @@ def launch(args):
             return
         if args.max_usage is not None:
             try:
-                docker(*execute, "grep", "-q", "AUTOLOOP_MAX_USAGE", ".autoloop/codex-usage.py")
+                docker(*execute, "grep", "-q", "AUTOLOOP_MAX_USAGE", ".autoloop/codex-cycle.sh")
             except Failure:
                 raise Failure("update the loop scripts in .autoloop before using --max-usage") from None
         try:
