@@ -298,7 +298,7 @@ stop_on_feature() {
 
 # Succeeds only when Codex itself says that the included usage is used up.
 usage_limited() {
-  [ "$agent" = codex ] || return 1
+  [ "$(autoloop_agent)" = codex ] || return 1
   usage=$(codex_usage)
   resets_at=
   case $usage in
