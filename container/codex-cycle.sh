@@ -400,11 +400,13 @@ codex_main() {
   max_usage=${AUTOLOOP_MAX_USAGE:-}
   if usage_limited "$max_usage"; then
     check_policy
+    echo "codex cycle: agent not started" >&2
     report usage-limited "" "Codex usage limit reached; nothing was started"
   fi
   if [ -n "$max_usage" ] && [ "$usage" = unknown ]; then
     # An unattended start needs a known state. A start by hand goes on.
     check_policy
+    echo "codex cycle: agent not started" >&2
     report usage-limited "" "Could not read the Codex usage state; nothing was started"
   fi
   check_policy
@@ -416,6 +418,8 @@ codex_main() {
     printf '\nSelected BACKLOG.md entry (line %s)\n%s\n' "$selection" "$item"
   } >"$scratch/prompt"
   check_policy
+  # From here on usage may be spent, whatever the result is.
+  printf '%s\n' "$agent cycle: agent started" >&2
   agent_status=0
   if [ "$agent" = claude ]; then
     claude_exec "$scratch/prompt" "$scratch/response.json" >/dev/null 2>&1 || agent_status=$?

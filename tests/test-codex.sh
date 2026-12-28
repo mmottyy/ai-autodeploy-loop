@@ -465,6 +465,7 @@ for mode in capped-at usage-null; do
   if [ "$mode" = capped-at ]; then
     check_stop 'the agent usage limit is reached (resets at ' 75
     grep -qx 'codex cycle: usage 300:20' "$CASE/log"
+    grep -qx 'codex cycle: agent not started' "$CASE/log"
   else
     check_stop 'the agent usage limit is reached (reset time unknown)' 75
   fi
@@ -484,6 +485,7 @@ unset AUTOLOOP_MAX_USAGE
 setup quota
 run
 check_stop 'the agent usage limit is reached (resets at ' 75
+grep -qx 'codex cycle: agent started' "$CASE/log" && ! grep -q 'agent not started' "$CASE/log"
 [ "$(wc -l <"$CASE/calls")" -eq 1 ] && [ "$(git rev-parse HEAD)" = "$original" ]
 [ "$(git branch --show-current)" = main ] && [ -z "$(git status --porcelain)" ]
 [ "$(git log -1 --format=%s "$(git branch --list 'feat/*' --format='%(refname:short)')")" = 'wip: usage-limited: First task' ]

@@ -413,6 +413,11 @@ main() {
       level=$4
       ;;
     --dry-run) MODE=dry-run ;;
+    --config)
+      # For auto.sh: the settings exactly as this service uses them. Runs no check and changes nothing.
+      MODE=config
+      exec 6>&1 1>&2
+      ;;
     --reviewed)
       MODE=reviewed
       SHA=${2:-}
@@ -423,6 +428,10 @@ main() {
   esac
 
   load_config
+  if [ "$MODE" = config ]; then
+    printf '%s\0' "$PROD" "$BARE" "$DENY" "$BRANCH" "$REMOTE" >&6
+    exit 0
+  fi
   mkdir -p "$STATE_DIR"
   chmod 700 "$STATE_DIR"
   exec 9>"$STATE_DIR/lock"
@@ -800,6 +809,8 @@ import_backlog() {
   remote_tip "$IMPORT_BRANCH" "$candidate"
   remote_tip "$BRANCH" "$base_tip"
   verify_lock
+  # The tip that was really checked. The caller must not guess it from an earlier look at the remote.
+  printf 'tip=%s\n' "$candidate" >&6
   cat "$scratch/report" >&6
   if [ "$SHA" != "$base_tip" ]; then
     bgit -c "remote.$REMOTE.mirror=false" -c push.followTags=false push --recurse-submodules=no --quiet "$REMOTE" "$SHA:refs/heads/$BRANCH" ||

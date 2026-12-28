@@ -200,6 +200,16 @@ class Labels(unittest.TestCase):
             show(log)
         self.assertEqual([c.args[0] for c in shown.call_args_list],
                          ["autoloop: usage before the cycle: 5h 20%, week 3%, 60min 7%"])
+        cycle = b"[autoloop 2026-01-01 00:00:00] cycle 2: sh x\n"
+        with tempfile.TemporaryFile() as log, patch("builtins.print") as shown:
+            log.write(b"codex cycle: usage 300:20\ncodex cycle: agent started\ncodex cycle: usage 300:100\n"
+                      + cycle + b"codex cycle: usage 300:7\ncodex cycle: agent not started\n"
+                      b"x codex cycle: agent started\ncodex cycle: agent started secret-marker\n")
+            show(log)
+        self.assertEqual([c.args[0] for c in shown.call_args_list], [
+            "autoloop: usage before the cycle: 5h 20%", "autoloop: agent started",
+            "autoloop: usage after the failed run: 5h 100%", "autoloop: usage before the cycle: 5h 7%",
+            "autoloop: agent not started"])
 
     def test_usage_limit(self):
         message = runpy.run_path(str(ROOT / "host/bin/launch.py"))["usage_limit"]
@@ -506,6 +516,18 @@ class Launch(Fixture):
         self.env["RESULT"] = "17"
         self.expect(17)
         self.assertTrue(self.log.read_text().endswith("loop\nstop\nrm\n"))
+
+    def test_recover_starts_no_agent(self):
+        def start(*options):
+            done = subprocess.run([ROOT / "run.sh", "--agent", "codex", "--timeout", "8", "--recover", *options],
+                                  env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=12)
+            return done.returncode, done.stdout
+        code, output = start()
+        self.assertEqual(code, 0, output)
+        self.assertIn("no agent was started", output)
+        self.assertEqual(self.log.read_text().split(), "create inspect start check stop rm".split())
+        for bad in ("--check", "--diagnose", "--list-projects", "--cycles=1", "--max-usage=80"):
+            self.assertEqual(start(bad)[0], 2, bad)
 
     def test_max_usage(self):
         def start(*options):

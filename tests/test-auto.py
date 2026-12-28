@@ -42,7 +42,8 @@ class Auto(unittest.TestCase):
             (h / name).chmod(0o700)
         self.write(".config/autoloop/projects/demo.json", json.dumps({"codex": {
             "workspace": f"{h}/work", "state": f"{h}/state", "image": "sha256:" + "b" * 64}}))
-        self.conf = f"REPO={h}/work\nPROD={h}/prod\nBARE={h}/bare\nDENY=\"secret/\"\necho secret-marker\n"
+        self.conf = f"REPO={h}/work\nPROD={h}/prod\nBARE={h}/bare\nDENY=\"secret/\"\necho secret-marker\n" \
+            "ALLOW=app.txt\nGITLEAKS_IMAGE=u\nMIN_FREE_KB=1\n"
         self.write(".config/autodeploy/demo.conf", self.conf)
         self.write(".config/autoloop/auto/demo.json", '{"branch": "backlog/next"}')
         self.mod = runpy.run_path(str(ROOT / "host/bin/auto.py"))
@@ -74,6 +75,8 @@ class Auto(unittest.TestCase):
         if callable(result):
             result = result()
         code, *lines = result if isinstance(result, tuple) else (result,)
+        if options == self.IMPORT and code == 0 and not lines:
+            lines = ["tip=" + self.git("origin.git", "rev-parse", "backlog/next")]
         return code, lines
 
     def state(self):
@@ -98,6 +101,12 @@ class Auto(unittest.TestCase):
 
     CYCLE = ("--cycles", "1", "--max-usage", "80")
     IMPORT = ("--import-backlog", "backlog/next")
+    RECOVER = [("--recover",), ("--sync-backlog", "--recover")]
+    INTERRUPTED = (143, "autoloop: interrupted (exit 143)")
+    FREE = "autoloop: agent not started"
+
+    def until_over(self):
+        self.edit(until=self.now - 1)
 
     def test_one_cycle_per_step(self):
         self.results = [(0, "autoloop: usage before the cycle: 5h 20%, week 3%"), 0]
@@ -156,7 +165,7 @@ class Auto(unittest.TestCase):
         self.assertEqual(len(self.calls), 1)
         self.assertIn("import: ", self.run_auto("--resume"))
         self.run_auto()
-        self.assertEqual(self.calls[1:], [self.IMPORT, self.CYCLE])
+        self.assertEqual(self.calls[1:], [*self.RECOVER, self.IMPORT, self.CYCLE])
 
     def test_sync_when_the_remote_is_ahead(self):
         self.commit(BACKLOG + "- [ ] more\n")
@@ -165,7 +174,7 @@ class Auto(unittest.TestCase):
 
     def test_usage_limit_waits_and_continues(self):
         reset = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.now + 1800))
-        self.results = [(75, STOP + f"the agent usage limit is reached (resets at {reset})", "autoloop: usage limit (exit 75)")]
+        self.results = [(75, self.FREE, STOP + f"the agent usage limit is reached (resets at {reset})", "autoloop: usage limit (exit 75)")]
         self.assertIn("waiting for usage until", self.run_auto())
         state = self.state()
         self.assertEqual((state["status"], state["runs"]), ("waiting", []))
@@ -177,9 +186,31 @@ class Auto(unittest.TestCase):
         self.commit(BACKLOG + "x\n", "backlog/next")
         self.assertIn("waiting for usage", self.run_auto())
         self.assertEqual((self.calls[1:], self.state()["status"]), ([self.IMPORT], "waiting"))
-        self.edit(until=self.now - 1)
+        self.until_over()
         self.run_auto()
         self.assertEqual(self.calls[2:], [self.CYCLE])
+
+    def test_only_a_refused_start_is_free(self):
+        """A limit in the middle of a run has spent usage. So may anything that is not clearly a refusal."""
+        limit = STOP + "the agent usage limit is reached (reset time unknown)"
+        self.write(".config/autoloop/auto/demo.json", '{"branch": "backlog/next", "max_runs": 1}')
+        for lines, counted in (((self.FREE, limit), 0), ((limit,), 1), (("autoloop: agent started", limit), 1),
+                               ((self.FREE, "autoloop: agent started", limit), 1)):
+            with self.subTest(lines=lines):
+                self.calls.clear()
+                self.results = [(75, *lines)]
+                self.run_auto()
+                self.assertEqual(len(self.state()["runs"]), counted)
+                self.until_over()
+                out = self.run_auto()
+                self.assertEqual(len(self.calls), 1 if counted else 2, out)
+                self.edit(runs=[], until=0, status="idle", reason="")
+
+    def test_usage_after_a_failed_run_is_not_the_start_value(self):
+        self.results = [(75, "autoloop: usage before the cycle: 5h 20%, week 3%", "autoloop: agent started",
+                         "autoloop: usage after the failed run: 5h 100%, week 9%")]
+        self.run_auto()
+        self.assertEqual(self.state()["usage"], "5h 20%, week 3%")
 
     def test_reset_times_are_bounded(self):
         reset = self.mod["reset_of"]
@@ -207,7 +238,7 @@ class Auto(unittest.TestCase):
         self.assertIn("Reason: cycle: tests kept failing; docker exec failed (exit 1)", self.run_auto("--status"))
         self.run_auto("--resume")
         self.run_auto()
-        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(self.calls[1:], [*self.RECOVER, self.CYCLE])
 
     def test_busy_is_no_failure(self):
         for result in ((73, "autoloop: workspace or agent profile in use (exit 73)"),
@@ -215,34 +246,171 @@ class Auto(unittest.TestCase):
             self.results = [result]
             self.assertIn("trying again later", self.run_auto())
             self.assertEqual((self.state()["status"], self.state()["runs"]), ("idle", []))
+        # The same code from somewhere else is a failure.
+        self.results = [(73, "autoloop: docker exec failed (exit 73)")]
+        self.run_auto(code=1)
 
-    def test_killed_once_recovers_twice_stops(self):
+    def test_kill_has_no_known_result(self):
+        """The launcher may live on and fail later, so nothing starts before a human looked."""
         self.commit(BACKLOG + "x\n", "backlog/next")
         self.run_auto()
-        self.commit(BACKLOG + "y\n", "backlog/next")
-        self.edit(status="running", step="cycle")
         self.calls.clear()
-        self.run_auto()  # a plain start recovers the leftover branch, so the import has to wait
-        self.assertEqual(self.calls, [self.CYCLE])
-        self.assertEqual(self.state()["interrupted"], 0)
-        self.run_auto()
-        self.assertEqual(self.calls[1:], [self.IMPORT, self.CYCLE])
-        self.edit(status="running", step="cycle")
-        self.results = [130]
-        self.run_auto(code=130)
-        self.assertEqual(self.state()["status"], "running")
-        self.assertIn("interrupted twice", self.run_auto(code=1))
-        self.assertEqual((len(self.calls), self.state()["status"]), (4, "stopped"))
-
-    def test_unreadable_state_stops(self):
-        self.run_auto()
-        for text in ("{", "[]", '{"status": 1}'):
-            (self.home / ".local/state/autoloop/demo/state.json").write_text(text)
+        for step in ("cycle", "import", "recovery"):
+            self.edit(status="running", step=step, reason="")
+            self.assertIn(f"{step}: ended without a result", self.run_auto(code=1))
             self.assertIn("stopped", self.run_auto())
+            self.assertEqual(self.calls, [])
+        # Resuming is refused while that launcher still holds the project.
+        for key in ("work", "state"):
+            fd = os.open(self.home / key, os.O_DIRECTORY)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            with self.assertRaisesRegex(self.mod["Failure"], "in use"):
+                self.run_auto("--resume")
+            os.close(fd)
+            self.assertEqual(self.state()["status"], "stopped")
+        self.run_auto("--resume")
+        self.run_auto()
+        self.assertEqual(self.calls, [*self.RECOVER, self.CYCLE])
+
+    def test_clean_interruption_is_reconciled_first(self):
+        self.commit(BACKLOG + "x\n", "backlog/next")
+        self.results = [self.INTERRUPTED]
+        self.run_auto(code=143)
+        self.assertEqual((self.state()["status"], self.state()["interrupted"]), ("recovering", 1))
+        self.calls.clear()
+        # The pending check survives a busy project, an unreachable remote and a second look.
+        self.results = [(73, "autoloop: workspace or agent profile in use (exit 73)")]
+        self.run_auto()
+        self.results = [0, (1, "autoloop: backlog sync stopped: deployment busy (exit 1)")]
+        self.run_auto()
+        self.assertEqual(self.calls, [self.RECOVER[0], *self.RECOVER])
+        self.assertEqual((self.state()["status"], self.state()["interrupted"]), ("recovering", 1))
+        self.git("bare", "remote", "set-url", "origin", "/nonexistent")
+        self.calls.clear()
+        self.run_auto()
+        self.assertEqual((self.calls, self.state()["interrupted"]), (self.RECOVER, 1))
+        self.git("bare", "remote", "set-url", "origin", str(self.home / "origin.git"))
+        self.run_auto()
+        self.assertEqual(self.calls[2:], [self.IMPORT, self.CYCLE])
+        self.assertEqual((self.state()["status"], self.state()["interrupted"]), ("idle", 0))
+
+    def test_late_failure_stops_the_recovery(self):
+        self.results = [self.INTERRUPTED, 0, (1, "autoloop: backlog sync stopped: unreleased workspace commits (exit 1)")]
+        self.run_auto(code=143)
+        self.assertIn("unreleased workspace commits", self.run_auto(code=1))
+        self.run_auto()
+        self.assertEqual(self.calls, [self.CYCLE, *self.RECOVER])
+
+    def test_interrupted_twice_stops(self):
+        for between in ([], [(73, "autoloop: workspace or agent profile in use (exit 73)")]):
+            self.calls.clear()
+            self.results = [self.INTERRUPTED, *between, 0, 0, self.INTERRUPTED]
+            self.run_auto(code=143)
+            for _ in between:
+                self.run_auto()
+            self.assertIn("interrupted twice", self.run_auto(code=1))
+            count = len(self.calls)
+            self.run_auto()
+            self.assertEqual(len(self.calls), count)
+            self.run_auto("--resume")
+            self.run_auto()
+
+    def test_unclean_interruption_stops(self):
+        for lines in (("autoloop: graceful shutdown incomplete", self.INTERRUPTED[1]),
+                      ("autoloop: stop failed; forcing removal", self.INTERRUPTED[1]),
+                      ("autoloop: docker exec failed (exit 143)",)):
+            self.results = [(143, *lines)]
+            self.run_auto(code=1)
+            self.assertEqual(self.state()["status"], "stopped")
+            self.run_auto("--resume")
+
+    def test_the_checked_tip_is_recorded(self):
+        self.commit(BACKLOG + "x\n", "backlog/next")
+
+        def moved():  # someone pushes between the look at the remote and the import
+            self.commit(BACKLOG + "y\n", "backlog/next")
+            return 0
+        self.results = [moved]
+        self.run_auto()
+        self.assertEqual(self.state()["imported"], self.git("origin.git", "rev-parse", "backlog/next"))
+        self.run_auto()
+        self.assertEqual(self.calls, [self.IMPORT, self.CYCLE, self.CYCLE])
+        self.commit(BACKLOG + "z\n", "backlog/next")
+        self.results = [(0, "candidate=1 excluded=0 new=1")]
+        self.assertIn("did not report", self.run_auto(code=1))
+
+    def test_unexpected_state_stops(self):
+        self.run_auto()
+        file = self.home / ".local/state/autoloop/demo/state.json"
+        good = file.read_text()
+        data = json.loads(good)
+        cases = ["{", "[]", '{"status": 1}', good[:-1] + ', "status": "idle"}'] + [json.dumps({**data, **c}) for c in (
+            {"status": "ready"}, {"status": ""}, {"status": "running"}, {"step": "cycle"}, {"status": "waiting"},
+            {"status": "stopped"}, {"reason": "x"}, {"until": -1}, {"until": self.now + 7 * 3600}, {"interrupted": 2},
+            {"interrupted": True}, {"runs": ["x"]}, {"runs": [self.now + 9999]}, {"runs": [1] * 101},
+            {"imported": "main"}, {"usage": "secret-marker"}, {"extra": 1})]
+        for text in cases:
+            with self.subTest(text=text):
+                file.write_text(text)
+                self.assertIn("State: stopped", self.run_auto("--status"))
+                self.assertIn("stopped", self.run_auto())
         self.assertEqual(len(self.calls), 1)
         self.run_auto("--resume")
         self.run_auto()
-        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(self.calls[1:], [*self.RECOVER, self.CYCLE])
+
+    def test_only_a_missing_path_is_a_first_run(self):
+        self.run_auto()
+        folder = self.home / ".local/state/autoloop/demo"
+        file, good = folder / "state.json", (folder / "state.json").read_text()
+        self.calls.clear()
+
+        def stopped():
+            self.assertIn("stopped", self.run_auto())
+            self.assertIn("State: stopped", self.run_auto("--status"))
+        file.unlink()
+        stopped()
+        file.symlink_to(self.home / "nowhere")
+        stopped()
+        file.unlink()
+        (self.home / "elsewhere.json").write_text(good)
+        file.symlink_to(self.home / "elsewhere.json")
+        stopped()
+        file.unlink()
+        file.write_text(good)
+        file.chmod(0o644)
+        stopped()
+        file.chmod(0o600)
+        os.link(file, self.home / "second")
+        stopped()
+        (self.home / "second").unlink()
+        self.assertIn("starting", self.run_auto())
+        self.calls.clear()
+        # The lock and every directory on the way are held to the same rule.
+        (folder / "lock").unlink()
+        (folder / "lock").symlink_to(self.home / "nowhere")
+        self.refused("lock file")
+        (folder / "lock").unlink()
+        folder.rename(self.home / "moved")
+        for target in ("nowhere", "moved"):
+            folder.symlink_to(self.home / target)
+            self.refused("safely")
+            folder.unlink()
+        self.assertFalse((self.home / "nowhere").exists())
+
+    def test_deploy_settings_are_the_ones_of_the_service(self):
+        """DENY from the environment, or a config the service itself refuses, must not enable anything."""
+        path = ".config/autodeploy/demo.conf"
+        full = self.conf
+        with patch.dict(os.environ, {"DENY": "secret/", "BRANCH": "other", "REMOTE": "other", "PROD": "/other"}):
+            self.assertEqual(self.mod["deployment"]("demo"),
+                             (f"{self.home}/prod", f"{self.home}/bare", "main", "origin"))
+            self.write(path, full.replace('DENY="secret/"\n', ""))
+            self.refused("DENY is empty")
+        for bad in ("BRANCH=../x\n", "MIN_FREE_KB=x\n", "ALLOW=\n", "PROD=prod\n", "exit 0\n", "false\n"):
+            with self.subTest(bad=bad):
+                self.write(path, full + bad)
+                self.refused("cannot read the deploy config")
 
     def test_pause_and_lock(self):
         out = io.StringIO()
@@ -252,8 +420,8 @@ class Auto(unittest.TestCase):
         self.assertIn("paused for all projects", self.run_auto("--status"))
         with contextlib.redirect_stdout(out):
             self.mod["main"](["--unpause"])
+        self.run_auto("--resume")
         folder = self.home / ".local/state/autoloop/demo"
-        folder.mkdir(parents=True, exist_ok=True)
         with (folder / "lock").open("w") as held:
             fcntl.flock(held, fcntl.LOCK_EX)
             self.assertIn("another step", self.run_auto())
@@ -305,7 +473,7 @@ class Auto(unittest.TestCase):
             rest = proc.stdout.read()
         self.assertEqual(proc.returncode, 143, rest)
         self.assertIn("interrupted", rest)
-        self.assertEqual((self.state()["status"], self.state()["step"]), ("running", "cycle"))
+        self.assertEqual((self.state()["status"], self.state()["step"]), ("recovering", ""))
 
 
 if __name__ == "__main__":

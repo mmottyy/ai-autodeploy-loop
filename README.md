@@ -448,9 +448,10 @@ A systemd timer calls `./auto.sh NAME` every 10 minutes. One step imports new ta
 | Result | What happens next |
 |---|---|
 | success, no work | look again in 10 minutes |
-| usage limit, or unknown usage | wait for the reset (1 hour if unknown, at most 6), then read it again. Nothing to do for you |
+| usage limit, or unknown usage | no Codex before the reset (1 hour if unknown, at most 6), then read it again. Nothing to do for you. **New tasks are still imported meanwhile** |
 | a loop started by hand is using the project | try again in 10 minutes |
-| cut off, e.g. by a reboot | go on in the next step. Twice in a row stops it |
+| interrupted with a finished cleanup (normal reboot, `systemctl stop`) | the next step uses no Codex: it recovers a leftover branch and checks that workspace, remote and production agree, then goes on. Twice in a row stops it |
+| killed or power loss, result unknown | **stopped** |
 | any other failure (verification, deploy, needs a human, login) | **stopped**: nothing starts until `--resume` |
 
 #### Enable it
@@ -478,6 +479,13 @@ systemctl --user enable --now autoloop@myapp.timer
 | `max_runs` | 9 | cycles started within 5 hours (1 to 100) |
 | `max_usage` | 80 | do not start when any window has reached this percentage (1 to 100) |
 
+`max_runs` counts every run that sent something to Codex, also one that ran out of usage. A start refused before that is
+not counted.
+
+**Production can change while usage is awaited.** Importing tasks pushes and deploys `BACKLOG.md`, including the build or
+restart of your deploy command. Undeployed `BACKLOG.md` changes already on main go out at that time too. Undeployed changes
+to any other file stop it before a deployment. Use `--pause` to hold deployments as well.
+
 A cycle can still pass the ceiling while it runs, and purchased credits may then be used. Keep no balance if you do not
 want that.
 
@@ -485,7 +493,7 @@ want that.
 
 ```sh
 ./auto.sh myapp --status    # state, reason, next time, runs and the last usage read
-./auto.sh myapp --resume    # clear a stop after looking at its reason
+./auto.sh myapp --resume    # clear a stop after looking at its reason; the next step checks the workspace first
 ./auto.sh --pause           # no new steps for any project (--unpause to go on)
 systemctl --user disable --now autoloop@myapp.timer
 journalctl --user-unit 'autoloop@myapp'

@@ -225,6 +225,8 @@ def arguments():
     parser.add_argument("--agent", choices=LOGIN)
     parser.add_argument("--project", metavar="NAME", help=f"use {PROJECTS}/NAME.json")
     parser.add_argument("--diagnose", action="store_true", help="inspect in a read-only container, no recovery or agent")
+    parser.add_argument("--recover", action="store_true",
+                        help="stop after the startup check and its branch recovery; start no agent")
     parser.add_argument("--check", action="store_true", help="check only; start no container")
     parser.add_argument("--list-projects", action="store_true", help="list projects and exit")
     parser.add_argument("--timeout", type=int, default=3600, help="overall seconds")
@@ -239,6 +241,9 @@ def arguments():
     if args.diagnose and (args.check or args.list_projects or args.sync_backlog
                           or args.import_backlog is not None or args.cycles is not None):
         parser.error("--diagnose cannot be combined with another operation or --cycles")
+    if args.recover and (args.check or args.list_projects or args.diagnose or args.max_usage is not None
+                         or args.import_backlog is not None or args.cycles is not None):
+        parser.error("--recover can only be combined with --sync-backlog")
     if args.import_backlog is not None:
         if args.sync_backlog or args.cycles is not None or not re.fullmatch(
                 r"backlog/[A-Za-z0-9_./-]+", args.import_backlog):
@@ -615,6 +620,7 @@ def show_events(log):
     # Command text and arbitrary verifier output stay private. Bound memory
     # even if a command writes an arbitrarily long line without a newline.
     log.seek(0)
+    started = False
     while True:
         line = log.readline(2048)
         if not line:
@@ -625,8 +631,15 @@ def show_events(log):
             continue
         usage = re.fullmatch(rb"codex cycle: usage((?: [0-9]{1,6}:[0-9]{1,3}){1,4})\n", line)
         if usage:
-            print("autoloop: usage before the cycle: " + ", ".join(
+            print(f"autoloop: usage {'after the failed run' if started else 'before the cycle'}: " + ", ".join(
                 window_name(*map(int, part.split(b":"))) for part in usage[1].split()), flush=True)
+        if re.fullmatch(rb"\[autoloop [0-9: -]+\] cycle [0-9]+: [ -~]+\n", line):
+            started = False
+        if line == b"codex cycle: agent started\n":
+            started = True
+            print("autoloop: agent started", flush=True)
+        if line == b"codex cycle: agent not started\n":
+            print("autoloop: agent not started", flush=True)
         if re.fullmatch(rb"\[autoloop [0-9: -]+\] (?:stopping: |archived startup request as |deploy ok: )[ -~]+\n", line):
             print(line.decode("ascii"), end="", flush=True)
 
@@ -944,6 +957,9 @@ def launch(args):
         startup_check(docker, execute, args)
         if args.diagnose:
             print("Result: DIAGNOSTICS PASSED")
+            return
+        if args.recover:
+            print("autoloop: workspace is ready; no agent was started", flush=True)
             return
         if args.max_usage is not None:
             try:
