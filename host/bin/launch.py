@@ -16,27 +16,170 @@ import tempfile
 import time
 import uuid
 
-# Shell configuration is executable project code. Never source it on the host.
+# Run only in the disposable container. Only fixed exit codes cross the boundary.
+# 79 means success with recovery; Docker/CLI failures must never imply success.
+RECOVERED = 79
+CHECKS = {
+    "Isolation": {40: "unsafe user, mounts or Docker socket"},
+    "Workspace lock": {41: "unsafe deployment directory or loop lock",
+                       42: "another loop holds the workspace lock"},
+    "Git": {43: "cannot inspect the standalone checkout", 44: "workspace has remotes",
+            45: "Git index is locked", 46: "Git operation in progress",
+            47: "uncommitted or untracked changes"},
+    "Loop config": {48: "cannot read loop configuration", 49: "configured agent does not match",
+                    50: "guard or Docker isolation disabled", 51: "missing cycle or verification command"},
+    "Wrapper": {56: "wrapper preflight failed"},
+    "Branch": {52: "not on the target branch or an autocycle branch",
+               53: "cannot verify target branch or HEAD", 54: "autocycle and target commits differ",
+               55: "clean autocycle branch; launch without --diagnose to recover"},
+    "Recovery": {57: "workspace changed before recovery", 58: "failed to switch to target branch",
+                 59: "switched to target; could not safely remove old branch",
+                 60: "could not verify workspace after switching"},
+}
+
 CHECK = r"""
-test "$(id -u)" != 0 && test -w /workspace && test -w "$HOME" || exit 1
-test ! -S /var/run/docker.sock
-test -w .git
-test ! -L .deploy
-test "$(git rev-parse --show-toplevel)" = /workspace
-remotes=$(git remote)
-changes=$(git status --porcelain)
-test -z "$remotes"
-test -z "$changes"
-. ./.autoloop/config
-test "${AUTOLOOP_AGENT:-codex}" = "$1"
-test "$AUTOLOOP_GUARD_CODEX" = yes
-test "$AUTOLOOP_CODEX_ISOLATION" = docker
-test -n "$AUTOLOOP_CYCLE_CMD"
-test -n "$AUTOLOOP_VERIFY_CMD"
-test "$(git branch --show-current)" = "${AUTOLOOP_BRANCH:-main}"
+import datetime, fcntl, os, re, stat, subprocess, sys
+
+agent, mode = sys.argv[1:]
+diagnose = mode == "diagnose"
+
+def require(ok, code):
+    if not ok:
+        sys.exit(code)
+
+require(os.getuid() and not os.path.exists("/var/run/docker.sock") and
+        (diagnose or all(os.access(p, os.W_OK) for p in ("/workspace", ".git", os.environ["HOME"]))), 40)
+require(os.path.isdir(".git") and not os.path.islink(".git"), 43)
+
+def lock_loop(create):
+    try:
+        if create:
+            os.makedirs(".deploy", exist_ok=True)
+        if not os.path.lexists(".deploy"):
+            require(not create, 41)
+            return None
+        directory = os.open(".deploy", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        name = ".codex-loop.lock"
+        try:
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            fd = os.open(name, flags | (os.O_CREAT if create else 0), 0o600, dir_fd=directory)
+        except FileNotFoundError:
+            if not create:
+                return None
+            raise
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, 41)
+        # Keep fd open until this isolated check process exits.
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return info
+    except BlockingIOError:
+        sys.exit(42)
+    except OSError:
+        sys.exit(41)
+
+lock = lock_loop(False)
+
+def run(command, code, **options):
+    try:
+        return subprocess.run(command, stdout=subprocess.PIPE, **options)
+    except OSError:
+        sys.exit(code)
+
+def git(*args, code=43):
+    result = run(["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+                  "-c", "core.untrackedCache=false", *args], code,
+                 env=dict(os.environ, GIT_OPTIONAL_LOCKS="0"))
+    require(not result.returncode, code)
+    return os.fsdecode(result.stdout).rstrip("\n")
+
+def clean():
+    require(git("rev-parse", "--show-toplevel") == "/workspace", 43)
+    require(not git("remote"), 44)
+    require(not os.path.lexists(".git/index.lock"), 45)
+    for marker in ("MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD",
+                   "rebase-apply", "rebase-merge", "sequencer", "BISECT_START"):
+        require(not os.path.lexists(".git/" + marker), 46)
+    require(not git("status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"), 47)
+
+clean()
+# Source project shell only inside the container. Keep its output out of the protocol.
+config = run(["sh", "-ecu", '''
+. ./.autoloop/config >/dev/null
+test "${AUTOLOOP_AGENT:-codex}" = "$1" || exit 49
+test "${AUTOLOOP_GUARD_CODEX:-}" = yes && test "${AUTOLOOP_CODEX_ISOLATION:-}" = docker || exit 50
+test -n "${AUTOLOOP_CYCLE_CMD:-}" && test -n "${AUTOLOOP_VERIFY_CMD:-}" || exit 51
 export AUTOLOOP_AGENT="$1"
-sh .autoloop/codex-cycle.sh --preflight
+sh .autoloop/codex-cycle.sh --preflight >/dev/null || exit 56
+printf %s "${AUTOLOOP_BRANCH:-main}"
+''', "config", agent], 48)
+require(config.returncode == 0, config.returncode if config.returncode in (49, 50, 51, 56) else 48)
+target = os.fsdecode(config.stdout)
+require(target and not target.startswith("-") and "\0" not in target, 48)
+current = git("branch", "--show-current")
+recover = current != target
+
+def same_commit():
+    head = git("rev-parse", "--verify", "HEAD", code=53)
+    require(head and head == git("rev-parse", "--verify", "refs/heads/" + target, code=53), 54)
+    return head
+
+if recover:
+    match = re.fullmatch(r"feat/autocycle-([0-9]{8}-[0-9]{6})-[1-9][0-9]*", current)
+    require(match, 52)
+    try:
+        datetime.datetime.strptime(match[1], "%Y%m%d-%H%M%S")
+    except ValueError:
+        sys.exit(52)
+    git("check-ref-format", "refs/heads/" + target, code=53)
+    original = same_commit()
+    require(not diagnose, 55)
+    # Avoid creating a missing lock until recovery is eligible. Recheck under lock.
+    if lock is None:
+        lock = lock_loop(True)
+    clean()
+    require(git("branch", "--show-current") == current and same_commit() == original, 57)
+    try:
+        require(os.path.samestat(lock, os.lstat(".deploy/.codex-loop.lock")), 57)
+    except OSError:
+        sys.exit(57)
+    git("switch", "--no-guess", target, code=58)
+    require(git("branch", "--show-current", code=60) == target and
+            git("rev-parse", "--verify", "HEAD", code=60) == original, 60)
+    require(git("rev-parse", "--verify", "refs/heads/" + current, code=59) == original, 59)
+    require(not git("status", "--porcelain", "--untracked-files=all",
+                    "--ignore-submodules=none", code=60), 60)
+    git("branch", "-d", "--", current, code=59)
+    sys.exit(79)
 """
+
+
+def startup_check(docker, execute, args):
+    code = 0
+    try:
+        docker(*execute, "python3", "-I", "-c", CHECK, args.agent,
+               "diagnose" if args.diagnose else "check")
+    except Failure as error:
+        if error.code != RECOVERED and not any(error.code in group for group in CHECKS.values()):
+            raise
+        code = error.code
+    failed = None
+    for label, reasons in CHECKS.items():
+        status = "NOT CHECKED" if failed else "PASS"
+        if code in reasons:
+            failed = reasons[code]
+            status = "FAIL - " + failed
+        elif label == "Recovery":
+            status = "NOT RUN"
+        if args.diagnose:
+            print(f"{label}: {status}")
+    if args.diagnose:
+        print("Authentication: NOT CHECKED", flush=True)
+    if failed:
+        raise Failure(failed)
+    if code == RECOVERED:
+        print("autoloop: recovered clean autocycle branch; returned to target branch", flush=True)
+
+
 LOGIN = {
     "codex": r"""
 CODEX_SOURCE_ONLY=yes
@@ -81,6 +224,7 @@ def arguments():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--agent", choices=LOGIN)
     parser.add_argument("--project", metavar="NAME", help=f"use {PROJECTS}/NAME.json")
+    parser.add_argument("--diagnose", action="store_true", help="inspect in a read-only container, no recovery or agent")
     parser.add_argument("--check", action="store_true", help="check only; start no container")
     parser.add_argument("--list-projects", action="store_true", help="list projects and exit")
     parser.add_argument("--timeout", type=int, default=3600, help="overall seconds")
@@ -90,6 +234,9 @@ def arguments():
     parser.add_argument("--sync-backlog", action="store_true",
                         help="fast-forward merged BACKLOG.md changes and deploy before launch")
     args = parser.parse_args()
+    if args.diagnose and (args.check or args.list_projects or args.sync_backlog
+                          or args.import_backlog is not None or args.cycles is not None):
+        parser.error("--diagnose cannot be combined with another operation or --cycles")
     if args.import_backlog is not None:
         if args.sync_backlog or args.cycles is not None or not re.fullmatch(
                 r"backlog/[A-Za-z0-9_./-]+", args.import_backlog):
@@ -573,6 +720,7 @@ def check(args):
         for fd in locks:
             os.close(fd)
     print("Isolation: NOT CHECKED (verified in the container at launch)")
+    print("Branch and working tree: NOT CHECKED (use --diagnose)")
     print("Loop config: NOT CHECKED (verified in the container at launch)")
     print("Authentication: NOT CHECKED")
     print("\nResult: " + ("NOT READY" if failed else "READY FOR LAUNCH"))
@@ -746,8 +894,12 @@ def launch(args):
         flags += ["--label", f"autoloop.run={run_id}", "--label", f"autoloop.agent={args.agent}"]
         if target.project is not None:
             flags += ["--label", f"autoloop.project={target.project}"]
+        writable = not args.diagnose
+        access = "" if writable else ",readonly"
+        if args.diagnose:
+            flags.append("--network=none")
         for target, source in mounts.items():
-            flags += ["--mount", f"type=bind,src={source},dst={target},bind-recursive=disabled"]
+            flags += ["--mount", f"type=bind,src={source},dst={target},bind-recursive=disabled{access}"]
         print(f"autoloop: creating isolated container (autoloop.run={run_id})", flush=True)
         raw = docker("create", "--pull=never", "--init", "--user", who,
                      "--workdir", "/workspace", "--cap-drop=ALL",
@@ -766,7 +918,7 @@ def launch(args):
                 or not any(x in ("no-new-privileges", "no-new-privileges:true")
                            for x in host["SecurityOpt"])
                 or len(obj["Mounts"]) != 2 or any(
-                    m["Type"] != "bind" or not m["RW"] or mounts.get(m["Destination"]) != m["Source"]
+                    m["Type"] != "bind" or m["RW"] != writable or mounts.get(m["Destination"]) != m["Source"]
                     for m in obj["Mounts"])):
             raise Failure("container inspection rejected")
         docker("start", cid)
@@ -774,12 +926,10 @@ def launch(args):
                    "-e", "AUTOLOOP_CONFIG=.autoloop/config",
                    "-e", "AUTOLOOP_AGENT=codex", cid)
         print("autoloop: checking workspace and isolation", flush=True)
-        try:
-            docker(*execute, "sh", "-ecu", CHECK, "check", args.agent)
-        except Failure as error:
-            if error.code == 1:
-                raise Failure("check workspace, agent config and wrapper preflight") from None
-            raise
+        startup_check(docker, execute, args)
+        if args.diagnose:
+            print("Result: DIAGNOSTICS PASSED")
+            return
         try:
             docker(*execute, "sh", "-ec", LOGIN[args.agent])
         except Failure as error:

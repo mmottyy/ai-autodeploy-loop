@@ -26,7 +26,7 @@ image = "sha256:" + "b" * 64
 # Mount sources come from the create arguments, never from this environment.
 saved = Path(os.environ["LOG"] + ".mounts")
 if cmd == "create":
-    mounts = [dict(part.split("=", 1) for part in args[i+1].split(",")) for i, a in enumerate(args) if a == "--mount"]
+    mounts = [dict(part.split("=", 1) for part in args[i+1].split(",") if "=" in part) for i, a in enumerate(args) if a == "--mount"]
     saved.write_text(json.dumps({m["dst"]: m["src"] for m in mounts}))
 sources = json.loads(saved.read_text()) if saved.exists() else {}
 work = sources.get("/workspace", "")
@@ -54,7 +54,9 @@ if cmd == "exec":
             k, v = args[i+1].split("=", 1)
             os.environ[k] = v
     args = args[pos+1:]
-    if args[0] == "python3":
+    if args[-1] in ("check", "diagnose"):
+        cmd = "check"
+    elif args[0] == "python3":
         cmd = "term" if "killpg" in args[-1] else "loop"
         args[-1] = args[-1].replace("/tmp/autoloop.pgid", work + "/pgid")
     else:
@@ -77,7 +79,10 @@ if cmd == "create":
     Path(work, "pgid").unlink(missing_ok=True)
     print(cid)
 elif cmd == "inspect":
-    mounts = [dict(Type="bind", Source=src, Destination=dst, RW=True) for dst, src in sources.items()]
+    created = json.loads(Path(os.environ["LOG"] + ".create").read_text())
+    readonly = [a.endswith(",readonly") for a in created if a.startswith("type=bind,")]
+    assert len(readonly) == 2 and readonly == ["--network=none" in created]*2
+    mounts = [dict(Type="bind", Source=src, Destination=dst, RW=not readonly[0]) for dst, src in sources.items()]
     if case == "mount":
         mounts[0]["Source"] = "/"
     print(json.dumps([dict(Id=cid, Image="sha256:"+"b"*64, State=dict(Status="created"),
@@ -310,7 +315,7 @@ class Fixture(unittest.TestCase):
             self.env[f"AUTOLOOP_{agent.upper()}_IMAGE"] = IMAGE
         for name, body in {
             "docker": DOCKER,
-            "git": '#!/bin/sh\ncase $1 in rev-parse) pwd;; branch) echo main;; esac',
+            "git": '#!/bin/sh\nwhile [ "$1" = -c ]; do shift 2; done; case $1 in rev-parse) pwd;; branch) echo main;; esac',
             "claude": '#!/bin/sh\ntest "$*" = "auth status" && test ! -e fail && cat "$HOME/auth"',
         }.items():
             (base / name).write_text(body)
@@ -477,6 +482,191 @@ class Launch(Fixture):
     def test_usage_limit_exit(self):
         self.env["RESULT"] = "75"
         self.assertIn("usage limit reached", self.expect(75))
+
+
+@unittest.skipIf(os.getuid() == 0 or os.getgid() == 0, "launcher requires non-root UID and GID")
+class Recovery(Fixture):
+    """Real Git, fake Docker and agent. Exercise the container code via run.sh."""
+    feature = "feat/autocycle-20260102-030405-123"
+
+    def setUp(self):
+        super().setUp()
+        (self.base / "git").unlink()
+        self.work = self.control.parent
+        self.deploy = self.work / ".deploy"
+        self.deploy.mkdir()
+        self.lock = self.deploy / ".codex-loop.lock"
+        self.lock.touch()
+        self.env.update(GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.name", "test")
+        self.git("config", "user.email", "test@example.invalid")
+        (self.work / ".gitignore").write_text(".deploy/\nlabel\npgid\n")
+        with (self.control / "autoloop.sh").open("w") as out:
+            out.write(f"""
+if test "$CASE" = wait; then
+    git switch -qc {self.feature} || exit 1
+    trap 'exit 130' TERM
+    touch "$HOME/started"
+    while :; do sleep 1; done
+fi
+test "$(git branch --show-current)" = "${{TARGET:-main}}" || exit 2
+echo cycle >> "$HOME/completed"
+""")
+        self.git("add", ".")
+        self.git("commit", "-qm", "base")
+        self.original = self.git("rev-parse", "HEAD")
+        self.git("switch", "-qc", self.feature)
+
+    def git(self, *args):
+        return subprocess.check_output(["git", *args], cwd=self.work, env=self.env, text=True).strip()
+
+    def diagnose(self, result, *extra):
+        run = subprocess.run([ROOT / "run.sh", "--agent", "codex", "--diagnose", *extra],
+                             env=self.env, capture_output=True, text=True, timeout=10)
+        output = run.stdout + run.stderr
+        self.assertEqual(run.returncode, result, output)
+        self.assertNotIn("secret-marker", output)
+        return output
+
+    def refused(self, message):
+        before = self.git("show-ref"), self.git("branch", "--show-current"), self.git("status", "--porcelain")
+        self.assertIn(message, self.expect(1))
+        self.assertEqual(before, (self.git("show-ref"), self.git("branch", "--show-current"),
+                                  self.git("status", "--porcelain")))
+        self.assertFalse((self.home / "completed").exists())
+        self.assertFalse((self.deploy / "request").exists())
+
+    def test_interrupt_and_timeout_then_restart(self):
+        self.git("switch", "-q", "main")
+        self.git("branch", "-d", self.feature)
+        for index, interrupt in enumerate((True, False), 1):
+            self.env["CASE"] = "wait"
+            proc = self.run_cli(timeout=8 if interrupt else 3)
+            for _ in range(180):
+                if (self.home / "started").exists():
+                    break
+                time.sleep(.015)
+            if interrupt:
+                proc.send_signal(signal.SIGINT)
+            out, _ = proc.communicate(timeout=10)
+            self.assertEqual(proc.returncode, 130 if interrupt else 124, out)
+            self.assertEqual(self.git("branch", "--show-current"), self.feature)
+            (self.home / "started").unlink()
+            self.env["CASE"] = "ok"
+            self.assertEqual(self.expect(0).count("recovered clean autocycle"), 1)
+            self.assertEqual(self.git("branch", "--format=%(refname:short)"), "main")
+            self.assertEqual(self.git("rev-parse", "HEAD"), self.original)
+            self.assertEqual((self.home / "completed").read_text(), "cycle\n" * index)
+
+    def test_hooks_and_custom_target(self):
+        self.git("branch", "-m", "main", "release")
+        self.env["TARGET"] = "release"
+        with (self.control / "config").open("a") as stream:
+            stream.write("\nAUTOLOOP_BRANCH=release\n")
+        self.git("commit", "-qam", "config")
+        self.git("branch", "-f", "release", "HEAD")
+        for name in ("post-checkout", "reference-transaction", "post-index-change"):
+            hook = self.work / ".git/hooks" / name
+            hook.write_text("#!/bin/sh\ntouch hook-ran\necho secret-marker\n")
+            hook.chmod(0o755)
+        self.lock.unlink()
+        self.assertIn("recovered", self.expect(0))
+        self.assertFalse((self.work / "hook-ran").exists())
+        self.assertEqual(self.git("branch", "--show-current"), "release")
+
+    def test_dirty_and_untracked(self):
+        marker = self.work / "secret-marker"
+        self.git("config", "status.showUntrackedFiles", "no")
+        marker.touch()
+        self.refused("uncommitted or untracked")
+        marker.unlink()
+        (self.work / ".gitignore").write_text(".deploy/\nlabel\npgid\nchanged\n")
+        self.refused("uncommitted or untracked")
+        self.git("add", ".gitignore")
+        self.refused("uncommitted or untracked")
+        self.git("commit", "-qm", "work")
+        self.refused("commits differ")
+
+    def test_other_branches(self):
+        for bad in ("feat/secret-marker", self.feature + "x", "feat/autocycle-20260230-030405-1"):
+            self.git("branch", "-m", bad)
+            self.refused("not on the target")
+        self.git("switch", "--detach", "-q")
+        self.refused("not on the target")
+
+    def test_operations(self):
+        for name in ("index.lock", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD",
+                     "rebase-apply", "rebase-merge", "sequencer", "BISECT_START"):
+            marker = self.work / ".git" / name
+            marker.touch()
+            self.refused("index is locked" if name == "index.lock" else "operation in progress")
+            marker.unlink()
+
+    def test_lock(self):
+        with self.lock.open("r") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.refused("another loop")
+            self.assertIn("another loop", self.diagnose(1))
+        self.lock.unlink()
+        self.lock.symlink_to("missing")
+        self.refused("unsafe deployment")
+        self.assertTrue(self.lock.is_symlink())
+
+    def test_diagnostic(self):
+        def snapshot():
+            return {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in self.work.rglob("*")
+                    if p.is_file() and p.name != "label"}
+        self.lock.unlink()
+        (self.deploy / "request").write_text("secret-marker")
+        for expected in (1, 0):
+            before = snapshot()
+            output = self.diagnose(expected)
+            self.assertIn("Wrapper: PASS", output)
+            self.assertIn("clean autocycle branch" if expected else "Branch: PASS", output)
+            self.assertEqual(before, snapshot())
+            self.assertEqual(self.log.read_text().split(), "create inspect start check stop rm".split())
+            self.log.unlink()
+            if expected:
+                self.git("switch", "-q", "main")
+
+    def test_invalid_wrapper(self):
+        (self.control / "codex-cycle.sh").write_text("echo secret-marker; exit 1\n")
+        self.git("commit", "-qam", "invalid wrapper")
+        self.assertIn("Wrapper: FAIL", self.diagnose(1))
+        self.refused("wrapper preflight failed")
+
+    def test_diagnose_existing_lock(self):
+        self.assertIn("clean autocycle", self.diagnose(1))
+        self.assertEqual(self.git("branch", "--show-current"), self.feature)
+        self.assertTrue(self.lock.exists())
+
+    def test_exclusive_options(self):
+        for args in (("--sync-backlog",), ("--import-backlog", "backlog/test"),
+                     ("--cycles", "1"), ("--check",), ("--list-projects",)):
+            self.diagnose(2, *args)
+        self.assertFalse(self.log.exists())
+
+    def test_missing_git(self):
+        script = self.base / "git"
+        script.write_text("#!/missing-interpreter\n")
+        script.chmod(0o755)
+        self.assertIn("cannot inspect", self.expect(1))
+        self.assertIn("Git: FAIL", self.diagnose(1))
+
+    def test_git_failure(self):
+        git = shutil.which("git")
+        for action, message in (("status", "cannot inspect"), ("switch", "failed to switch"),
+                                ("branch -d", "could not safely remove")):
+            script = self.base / "git"
+            script.write_text(f'#!/bin/sh\ncase " $* " in *" {action} "*) echo secret-marker >&2; exit 1;; esac\n'
+                              f'exec "{git}" "$@"\n')
+            script.chmod(0o755)
+            self.assertIn(message, self.expect(1))
+            script.unlink()
+            self.assertEqual(self.git("branch", "--show-current"), "main" if action == "branch -d" else self.feature)
+            self.assertEqual(self.git("rev-parse", self.feature), self.original)
+            self.assertFalse((self.home / "completed").exists())
 
 
 @unittest.skipIf(os.getuid() == 0 or os.getgid() == 0, "launcher requires non-root UID and GID")
@@ -707,7 +897,7 @@ class Projects(Fixture):
         # One shared workspace is configured for one agent at a time.
         code, output = self.start("myapp", "claude")
         self.assertEqual(code, 1)
-        self.assertIn("agent config", output)
+        self.assertIn("configured agent does not match", output)
 
     def test_other_project_must_be_readable(self):
         self.save("another-app", "{broken")
@@ -832,6 +1022,7 @@ class Projects(Fixture):
             self.assertIn(line, output.splitlines())
         self.assertRegex(output, r"SELinux: (NOT APPLICABLE|FAIL)")
         self.assertRegex(output, r"Isolation: NOT CHECKED")
+        self.assertIn("Branch and working tree: NOT CHECKED", output)
         self.assertNotIn(str(self.base), output)
 
     def test_check_reports_failures(self):
