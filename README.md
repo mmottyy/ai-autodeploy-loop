@@ -390,12 +390,35 @@ Two layouts work for a project that uses both agents:
   `BARE`. A service refuses to deploy when the other agent has already moved the remote branch, so bring the
   other workspace up to date before using it.
 
-#### What `--check` covers
+#### Startup checks and recovery after interruption
 
-It starts no container, runs no project code and writes nothing to the workspace or the state directory. It checks the
-project file, both directories, a running loop, the deploy service, Docker, the image and the SELinux labels. Isolation inside the
-container, `.autoloop/config` and the login are shown as `NOT CHECKED`: only a real start verifies them. The exit
-status is 0 for `READY FOR LAUNCH` and 1 for `NOT READY`.
+```sh
+./run.sh --project myapp --agent codex --check
+./run.sh --project myapp --agent codex --diagnose
+```
+
+- `--check` starts no container. It checks the configuration, both directories, running loops, deployment,
+  Docker, image and SELinux. The branch and working tree, container isolation, loop config and authentication
+  remain `NOT CHECKED`. Exit 0 means `READY FOR LAUNCH` and 1 means `NOT READY`.
+- `--diagnose` mounts the workspace and agent state read-only in a disposable container with networking disabled.
+  It runs the shared startup checks, including project configuration and wrapper preflight. It prints a fixed
+  reason for the first failure and marks later checks `NOT CHECKED`. It skips write access, authentication
+  and quota checks. It sends no prompt and performs no recovery, sync or deployment. Exit 0 means the checks
+  passed. A failed check, including a recoverable branch, returns 1. Use it separately from `--check`,
+  `--cycles`, `--list-projects`, sync and import.
+
+A normal launch can recover a leftover branch matching exactly `feat/autocycle-YYYYMMDD-HHMMSS-PID`.
+Before switching, the isolated container holds the loop lock and verifies both conditions:
+
+- HEAD and the configured target branch (default `main`) point to the same commit.
+- There are no staged, unstaged or untracked changes, Git index lock or operations in progress
+  such as merge, rebase or cherry-pick.
+
+With hooks disabled, the launcher switches to the target and deletes the old branch with `git branch -d`.
+It reports recovery once and continues into development and deployment. If a condition cannot be verified,
+it stops. If deletion fails after switching, both branches remain. It never discards pending changes or removes
+locks. Use `--diagnose` and preserve any changes or commits before restarting. Sync runs before startup with
+`--sync-backlog`, and `--import-backlog` exits without launching. Neither recovers a branch during sync.
 
 #### Moving from the environment variables
 
